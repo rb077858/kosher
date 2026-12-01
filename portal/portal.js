@@ -1986,6 +1986,10 @@ const PROVISION_CERT_SHA256 = "U9tAIiq6PH6IaDxarv0MT8lFYWwNnyvJDw1neUUTYNc";
 function kosherPhonePanelHtml() {
   return `<div class="panel"><div class="panel-head"><h2>הכנת טלפון כשר (מנהל מערכת בלבד)</h2></div><div class="panel-body stack">
     <p class="muted small" style="margin:0">טלפון חדש או אחרי איפוס להגדרות יצרן, בלי חשבון Google: במסך הפתיחה הראשון מקישים 6 פעמים על מקום ריק, וסורקים את הברקוד הזה. הטלפון מוריד את מסנן כשר, ננעל (אי אפשר להסיר, לאפס או להיכנס למצב בטוח) ונפתח על הרישום למוסד הזה. רק הסרת הטלפון מרשימת המכשירים משחררת אותו.</p>
+    <div class="field"><label>הגנת איפוס: מזהה חשבון Google של מנהל המערכת</label>
+      <div style="display:flex;gap:8px"><input class="input ltr mono" id="kpFrp" inputmode="numeric" placeholder="מספר ארוך, לא כתובת מייל" style="flex:1;min-width:0">
+      <button class="btn ghost" id="btnKpFrpSave">${ic("shield")}שמירה למוסד</button></div>
+      <div class="muted small" id="kpFrpStatus" style="margin-top:4px"></div></div>
     <div class="field"><label>רשת Wi-Fi (לא חובה)</label><input class="input ltr" id="kpSsid" placeholder="SSID" autocomplete="off"></div>
     <div class="field"><label>סיסמת Wi-Fi</label><input class="input ltr" id="kpPass" type="password" autocomplete="new-password"></div>
     <div class="field"><label>אבטחה</label><select class="input" id="kpSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="NONE">ללא סיסמה</option><option value="WEP">WEP</option></select></div>
@@ -1995,7 +1999,32 @@ function kosherPhonePanelHtml() {
   </div></div>`;
 }
 
+const myGoogleId = () => S.user?.providerData?.find((p) => p.providerId === "google.com")?.uid || "";
+const validGoogleId = (v) => /^[0-9]{6,30}$/.test(v);
+
 function wireKosherPhonePanel(joinLink, inst) {
+  // Factory reset protection: after a reset from recovery mode, only this Google account can set the
+  // phone up again. Saved on the institution doc (phones already provisioned pick it up) and put in
+  // the QR (new phones have it from the first minute). App side: DeviceOwner.setFrp.
+  const saved = (inst.frpAccounts || [])[0] || "";
+  $("kpFrp").value = saved || myGoogleId();
+  const showStatus = () => {
+    const cur = (S.inst.frpAccounts || [])[0] || "";
+    $("kpFrpStatus").textContent = cur
+      ? `פעיל בטלפונים הכשרים של המוסד (חשבון ${cur}${cur === myGoogleId() ? ", החשבון שמחובר עכשיו" : ""}). טלפון שאופס ממצב השחזור ידרוש את החשבון הזה. דורש Android 11 ומעלה.`
+      : (myGoogleId() ? "עוד לא נשמר למוסד. מולא אוטומטית מחשבון ה-Google שמחובר לפורטל." : "התחברו לפורטל עם Google כדי למלא את המזהה אוטומטית.");
+  };
+  showStatus();
+  $("btnKpFrpSave").onclick = async () => {
+    const v = $("kpFrp").value.trim();
+    if (v && !validGoogleId(v)) return toast("מזהה חשבון Google הוא מספר ארוך, לא כתובת מייל", true);
+    try {
+      await updateDoc(doc(db, "institutions", inst.id), { frpAccounts: v ? [v] : [] });
+      S.inst.frpAccounts = v ? [v] : [];
+      showStatus();
+      toast(v ? "הגנת האיפוס נשמרה" : "הגנת האיפוס בוטלה");
+    } catch (e) { toast("השמירה נכשלה: " + e.message, true); }
+  };
   const payload = () => {
     const p = {
       "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "com.kosherguard.filter/com.kosherguard.filter.admin.AdminReceiver",
@@ -2004,6 +2033,8 @@ function wireKosherPhonePanel(joinLink, inst) {
       "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
       "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE": { kg_join_link: joinLink },
     };
+    const frp = $("kpFrp").value.trim();
+    if (validGoogleId(frp)) p["android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE"].kg_frp_account = frp;
     const ssid = $("kpSsid").value.trim();
     if (ssid) {
       p["android.app.extra.PROVISIONING_WIFI_SSID"] = ssid;
@@ -2016,7 +2047,7 @@ function wireKosherPhonePanel(joinLink, inst) {
     try { $("kpQr").innerHTML = makeQr(payload()).createSvgTag({ cellSize: 4, margin: 6 }); }
     catch { $("kpQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
   };
-  ["kpSsid", "kpPass", "kpSec"].forEach((id) => { $(id).oninput = draw; });
+  ["kpSsid", "kpPass", "kpSec", "kpFrp"].forEach((id) => { $(id).oninput = draw; });
   $("btnKpDl").onclick = () => downloadQr(payload(), `kosher-phone-${inst.id}.png`);
   draw();
 }
