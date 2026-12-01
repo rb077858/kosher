@@ -1963,7 +1963,9 @@ async function renderEnroll() {
             <li><h4>שם וכיתה</h4><p>האפליקציה נפתחת ישר למסך הרישום. מקלידים שם וכיתה, והטלפון מופיע מיד ברשימת המכשירים.</p></li>
             <li><h4>הרשאות</h4><p>מאשרים את ההרשאות שהאפליקציה מבקשת, וזהו.</p></li>
           </ol></div></div>
+        ${S.isSuper ? kosherPhonePanelHtml() : ""}
       </div></div>`);
+  if (S.isSuper) wireKosherPhonePanel(link, inst);
   try { $("enrollQr").innerHTML = makeQr(link).createSvgTag({ cellSize: 6, margin: 6 }); }
   catch { $("enrollQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
   $("btnDlQr").onclick = () => downloadQr(link, `kosherguard-${inst.id}.png`);
@@ -1971,6 +1973,52 @@ async function renderEnroll() {
   $("joinLink").onclick = (e) => e.target.select();
   const sh = $("btnShareLink");
   if (sh) sh.onclick = () => navigator.share({ title: `רישום ל${inst.name ? "מסנן כשר · " + inst.name : "מסנן כשר"}`, text: "קישור להתקנת מסנן כשר ולרישום הטלפון:", url: link }).catch(() => {});
+}
+
+// ----- Kosher phone (Device Owner) provisioning — system admin only -----------------
+// A QR scanned on a factory-fresh phone's welcome screen (6 taps): the phone downloads the app,
+// makes it its Device Owner (locked: no uninstall / factory reset / safe mode), then opens on this
+// institution's registration. App side: app/admin/DeviceOwner.kt. The checksum is the SHA-256 of
+// the release signing certificate; it changes only if the signing key does.
+const PROVISION_APK = "https://kosher.reembir.com/downloads/KosherGuard.apk";
+const PROVISION_CERT_SHA256 = "U9tAIiq6PH6IaDxarv0MT8lFYWwNnyvJDw1neUUTYNc";
+
+function kosherPhonePanelHtml() {
+  return `<div class="panel"><div class="panel-head"><h2>הכנת טלפון כשר (מנהל מערכת בלבד)</h2></div><div class="panel-body stack">
+    <p class="muted small" style="margin:0">טלפון חדש או אחרי איפוס להגדרות יצרן, בלי חשבון Google: במסך הפתיחה הראשון מקישים 6 פעמים על מקום ריק, וסורקים את הברקוד הזה. הטלפון מוריד את מסנן כשר, ננעל (אי אפשר להסיר, לאפס או להיכנס למצב בטוח) ונפתח על הרישום למוסד הזה. רק הסרת הטלפון מרשימת המכשירים משחררת אותו.</p>
+    <div class="field"><label>רשת Wi-Fi (לא חובה)</label><input class="input ltr" id="kpSsid" placeholder="SSID" autocomplete="off"></div>
+    <div class="field"><label>סיסמת Wi-Fi</label><input class="input ltr" id="kpPass" type="password" autocomplete="new-password"></div>
+    <div class="field"><label>אבטחה</label><select class="input" id="kpSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="NONE">ללא סיסמה</option><option value="WEP">WEP</option></select></div>
+    <div class="qr-box" id="kpQr"></div>
+    <button class="btn ghost" id="btnKpDl">${ic("download")}הורדת הברקוד</button>
+    <p class="muted small" style="margin:0">הסיסמה לא נשמרת ולא נשלחת לשום מקום, היא נכנסת רק לברקוד. אל תשתפו ברקוד שיש בו סיסמת Wi-Fi.</p>
+  </div></div>`;
+}
+
+function wireKosherPhonePanel(joinLink, inst) {
+  const payload = () => {
+    const p = {
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "com.kosherguard.filter/com.kosherguard.filter.admin.AdminReceiver",
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": PROVISION_APK,
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM": PROVISION_CERT_SHA256,
+      "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
+      "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE": { kg_join_link: joinLink },
+    };
+    const ssid = $("kpSsid").value.trim();
+    if (ssid) {
+      p["android.app.extra.PROVISIONING_WIFI_SSID"] = ssid;
+      p["android.app.extra.PROVISIONING_WIFI_SECURITY_TYPE"] = $("kpSec").value;
+      if ($("kpSec").value !== "NONE") p["android.app.extra.PROVISIONING_WIFI_PASSWORD"] = $("kpPass").value;
+    }
+    return JSON.stringify(p);
+  };
+  const draw = () => {
+    try { $("kpQr").innerHTML = makeQr(payload()).createSvgTag({ cellSize: 4, margin: 6 }); }
+    catch { $("kpQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
+  };
+  ["kpSsid", "kpPass", "kpSec"].forEach((id) => { $(id).oninput = draw; });
+  $("btnKpDl").onclick = () => downloadQr(payload(), `kosher-phone-${inst.id}.png`);
+  draw();
 }
 
 // ----- Policy -------------------------------------------------------------
