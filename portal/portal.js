@@ -922,6 +922,14 @@ function buildDrawer(d) {
         <div><small class="muted">פקודות אחרונות</small><div class="log" id="dCmds" style="max-height:180px"></div></div>
       </div></div>` : ""}
 
+      ${S.isSuper ? `<div class="panel"><div class="panel-head"><h2>ניהול הטלפון (מנהל מערכת בלבד)</h2></div><div class="panel-body stack" style="gap:10px">
+        <p class="muted small" style="margin:0" id="dSysState"></p>
+        <div class="row-actions">
+          <button class="btn sm ghost" type="button" id="dResetLock">${ic("key")}איפוס נעילת המסך</button>
+          <button class="btn sm danger" type="button" id="dWipe">${ic("trash")}מחיקת הטלפון (איפוס יצרן)</button></div>
+        <p class="muted small" style="margin:0">איפוס הנעילה מסיר את הקוד / הסיסמה / התבנית, והתלמיד בוחר חדשה. מחיקה מחזירה את הטלפון להגדרות יצרן: כל המידע בו נמחק, והוא נשאר ברשימת המכשירים עד שתסירו אותו.</p>
+      </div></div>` : ""}
+
       <div class="panel"><div class="panel-head"><h2>קוד שחרור בלי אינטרנט</h2></div><div class="panel-body stack" style="gap:10px">
         <p class="muted small" style="margin:0">כשהטלפון מציג "קוד אתגר" בן 6 ספרות, הקלידו אותו כאן ומסרו לתלמיד את הקוד שיתקבל.</p>
         <input class="input ltr mono" id="dChallenge" inputmode="numeric" maxlength="6" placeholder="קוד אתגר מהמכשיר">
@@ -972,6 +980,8 @@ function buildDrawer(d) {
     out.hidden = false;
   };
 
+  if (S.isSuper) wireSystemAdminPanel(d);
+
   if (can("liveView")) {
     $("dLiveOn").onclick = () => updateDoc(doc(db, "devices", d.id), { liveUntil: Timestamp.fromMillis(now() + 10 * 60 * 1000) }).then(() => toast("צפייה חיה הופעלה"), fail);
     $("dLiveOff").onclick = () => updateDoc(doc(db, "devices", d.id), { liveUntil: Timestamp.fromMillis(0) }).then(() => toast("צפייה חיה הופסקה"), fail);
@@ -996,7 +1006,8 @@ function buildDrawer(d) {
     $("dMsg").onsubmit = (e) => { e.preventDefault(); send("message", { text: e.target.text.value.trim() }); e.target.reset(); };
     S.drawerSubs.push(onSnapshot(query(collection(db, "devices", d.id, "commands"), orderBy("createdAt", "desc"), limit(8)), (snap) => {
       const names = { ping: "דיווח עכשיו", syncPolicy: "סנכרון מדיניות", adminUnlock: "פתיחת הגדרות", lockNow: "נעילת הגדרות", unlockApp: "שחרור אפליקציה", message: "הודעה",
-        fullscreen: "הודעה על כל המסך", deviceLock: "נעילת המכשיר", deviceUnlock: "פתיחת המכשיר" };
+        fullscreen: "הודעה על כל המסך", deviceLock: "נעילת המכשיר", deviceUnlock: "פתיחת המכשיר",
+        resetLock: "איפוס נעילת מסך", wipe: "מחיקת הטלפון" };
       const st = { pending: ["ממתין", "warn"], done: ["בוצע", "green"], failed: ["נכשל", "red"] };
       $("dCmds").innerHTML = snap.docs.map((c) => {
         const x = c.data(), [label, cls] = st[x.status] || [x.status, ""];
@@ -1103,6 +1114,35 @@ function updateDrawer(d) {
     $("dLiveState").className = "pill " + (isLive(d) ? "red" : "");
     $("dLiveState").textContent = isLive(d) ? `פעיל עד ${fmtTime(ms(d.liveUntil))}` : "כבוי";
   }
+}
+
+// Erase / reset the screen lock: system admin only (also enforced by the Firestore rules).
+// What each phone can do comes from its own report (app cloud/DeviceStatus: canWipe, canResetLock).
+function wireSystemAdminPanel(d) {
+  const name = d.studentName || d.label || "הטלפון";
+  const state = d.deviceOwner ? "טלפון כשר (בעלים של המכשיר)."
+    : d.canWipe ? "טלפון רגיל עם הרשאת מנהל: אפשר למחוק, אי אפשר לאפס נעילה."
+    : "טלפון רגיל: אין לאפליקציה הרשאה למחוק אותו או לאפס את הנעילה (נדרשת הפעלה מחדש של הרשאת מנהל המכשיר בגרסה 3.24 ומעלה).";
+  const lockNote = d.deviceOwner && !d.canResetLock ? " איפוס נעילה יהיה זמין אחרי שהתלמיד יפתח את הטלפון פעם אחת עם הקוד שלו." : "";
+  $("dSysState").textContent = state + lockNote;
+  $("dResetLock").disabled = !d.canResetLock;
+  $("dWipe").disabled = !d.canWipe;
+  const send = (type) => addDoc(collection(db, "devices", d.id, "commands"), {
+    type, payload: {}, status: "pending", createdAt: serverTimestamp(), createdBy: S.email,
+  });
+  $("dResetLock").onclick = () => {
+    if (!confirm(`להסיר את נעילת המסך של "${name}"?
+
+הטלפון ייפתח בלי קוד, והתלמיד יוכל לבחור קוד חדש.`)) return;
+    send("resetLock").then(() => toast("הפקודה נשלחה"), fail);
+  };
+  $("dWipe").onclick = () => {
+    const typed = prompt(`מחיקת "${name}" מחזירה אותו להגדרות יצרן. כל המידע בטלפון יימחק, ואין דרך לבטל.
+
+לאישור, הקלידו: מחיקה`);
+    if (typed?.trim() !== "מחיקה") { if (typed != null) toast("לא נמחק: המילה לא הוקלדה נכון", true); return; }
+    send("wipe").then(() => toast("פקודת המחיקה נשלחה. הטלפון יימחק כשיהיה מחובר לאינטרנט"), fail);
+  };
 }
 
 async function removeDevice(d) {
