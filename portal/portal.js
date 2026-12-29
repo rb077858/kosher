@@ -1,16 +1,17 @@
 // KosherGuard management portal. Super admins (SUPER_ADMINS) manage institutions and their
 // managers; institution managers manage their own devices, policy, staff and unlock codes.
 // Data model and access rules: firebase/firestore.rules.
-import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword,
   createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail, signOut, connectAuthEmulator,
+  initializeAuth, inMemoryPersistence, browserPopupRedirectResolver, getAdditionalUserInfo, deleteUser,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, addDoc, collection, query, where,
   orderBy, limit, onSnapshot, writeBatch, serverTimestamp, Timestamp, getCountFromServer, connectFirestoreEmulator,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
-import { FIREBASE_CONFIG, SUPER_ADMINS, ONLINE_WINDOW_MS } from "../assets/config.js";
+import { FIREBASE_CONFIG, GATEWAY_URL, SUPER_ADMINS, ONLINE_WINDOW_MS } from "../assets/config.js";
 import { newMasterSecret, randomToken, computeUnlockCode, makeSlotKey } from "../assets/kgcrypto.js";
 
 const app = initializeApp(FIREBASE_CONFIG);
@@ -116,9 +117,21 @@ const minutesToTime = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${S
 const timeToMinutes = (v) => { const [h, m] = v.split(":").map(Number); return h * 60 + m; };
 const isOnline = (d) => now() - ms(d.lastSeen) < ONLINE_WINDOW_MS;
 const isLive = (d) => ms(d.liveUntil) > now();
-/** The phone's last alert, unless it's old or a manager marked it as handled. */
+/** The permission an alert is about ("deviceAdmin"), or "" for a one-time event. Versions before 4.1 sent only the text. */
+const alertPermission = (a) => a?.permission || (/^הרשאת מנהל מכשיר בוטלה/.test(a?.text || "") ? "deviceAdmin" : "");
+/**
+ * The phone's last alert. One about a permission stays until the phone itself reports that the
+ * permission is back (or the institution chose to do without it); nobody can dismiss it. Any other
+ * is an event with nothing to detect: it goes when a manager marks it as handled, or after a day.
+ */
 function openAlert(d) {
   const a = d.lastAlert;
+  const perm = alertPermission(a);
+  if (perm) {
+    if ((d.protectionSkipped || []).includes(perm)) return false;
+    // A report from the very moment of the alert may still say "on" (Android switches it off a few seconds later).
+    return !(d.protection?.[perm] === true && ms(d.lastSeen) - ms(a.at) > 25_000);
+  }
   return !!(a?.text && a.at && now() - ms(a.at) < 24 * 3600e3 && ms(a.at) > ms(d.alertHandledAt));
 }
 function deviceIssues(d) {
@@ -136,7 +149,7 @@ function deviceIssues(d) {
   if (d.localChanges?.length) out.push("שונה ידנית בטלפון: " + localChangesText(d));
   // Reported by the phone the moment it happened (admin revoked, a data-wipe attempt, …).
   const alert = d.lastAlert;
-  if (openAlert(d) && !out.includes(alert.text)) {
+  if (openAlert(d) && !out.some((x) => alert.text.startsWith(x))) {
     out.push(`${alert.text} (${ago(alert.at)})`);
   }
   // Silent for hours: off, no internet — or the app was removed / its data wiped.
@@ -148,7 +161,9 @@ const SILENT_MS = 2 * 60 * 60 * 1000;
 // Settings changed on the phone itself (during an admin unlock) — reported as localChanges keys.
 const LOCAL_CHANGE_LABELS = {
   profileId: "חבילת סינון", customCategoryIds: "קטגוריות", customAppPackages: "אפליקציות חסומות",
-  filteringEnabled: "הסינון", playStore: "Google Play", blockedDomains: "אתרים חסומים", adBlock: "חוסם פרסומות", aiStrict: "סינון חכם",
+  filteringEnabled: "הסינון", playStore: "Google Play", blockedDomains: "אתרים חסומים", allowedDomains: "אתרים פתוחים תמיד",
+  skipPermissions: "הרשאות", filterMode: "סינון אתרים", aiBlocked: "סינון חכם", aiOffline: "סינון חכם",
+  adBlock: "חוסם פרסומות", aiStrict: "סינון חכם", // phones on versions before 4.1
   dnsServer: "שרת DNS", vpnEnabled: "סינון אתרים", downtimeEnabled: "שעות שינה", downtimeStartMinutes: "שעות שינה",
   downtimeEndMinutes: "שעות שינה", dailyDeviceLimitEnabled: "מגבלת זמן", dailyDeviceLimitMinutes: "מגבלת זמן",
   essentialCountsTowardTime: "ספירת זמן", autoUpdate: "עדכון אוטומטי", blockApkInstall: "התקנת קובצי APK",
@@ -255,9 +270,19 @@ const DEFAULT_SETTINGS = {
   profileId: "recommended", customCategoryIds: [], customAppPackages: [], filteringEnabled: true,
   downtimeEnabled: false, downtimeStartMinutes: 22 * 60, downtimeEndMinutes: 7 * 60,
   dailyDeviceLimitEnabled: false, dailyDeviceLimitMinutes: 120, essentialAppPackages: [],
-  blockedDomains: [], adBlock: false, dnsServer: "", vpnEnabled: true, essentialCountsTowardTime: false, autoUpdate: false,
-  playStore: "open", kosherStore: true, blockApkInstall: false,
+  blockedDomains: [], allowedDomains: [], filterMode: "standard", adBlock: true, dnsServer: "", vpnEnabled: true, essentialCountsTowardTime: false, autoUpdate: false,
+  playStore: "open", kosherStore: true, blockApkInstall: false, skipPermissions: [],
 };
+/** Permissions the app asks for: id (guard/Needed in the app), name, what is lost without it. */
+const PERMISSIONS = [
+  ["accessibility", "שירות נגישות", "בלעדיה אין חסימת אפליקציות, זמני מסך והגנה על ההגדרות"],
+  ["deviceAdmin", "מנהל מכשיר", "בלעדיה אפשר להסיר את האפליקציה, ולא תגיע התראה על כך"],
+  ["vpn", "סינון אתרים (VPN)", "בלעדיה אין סינון אתרים"],
+  ["usage", "נתוני שימוש", "בלעדיה אין ספירת זמן ומגבלות זמן"],
+  ["overlay", "הצגה מעל אפליקציות", "בלעדיה אין מסך נעילה כששירות הנגישות כבוי"],
+  ["notifications", "התראות", "בלעדיה התלמיד לא רואה הודעות מכם"],
+  ["certificate", "דף חסימה בדפדפן", "בלעדיו אין מסך טעינה, דף חסימה ותוכן במקום פרסומות"],
+];
 const DEFAULT_TELEMETRY = { reportDomains: true, reportApps: true, intervalMinutes: 5 };
 
 // ---------------------------------------------------------------------------
@@ -385,6 +410,7 @@ function route() {
   if (a === "inst" && b) return renderInstitution(b, c || "home", d);
   if (a === "institutions") return renderInstitutions();
   if (a === "managers") return renderManagers();
+  if (a === "provision") return renderProvision(b).catch(fail);
   if (a === "overview") return renderOverview();
   go("overview");
 }
@@ -401,6 +427,7 @@ function superSide(active) {
     { href: "overview", icon: "grid", label: "סקירה כללית", on: active === "overview" },
     { href: "institutions", icon: "building", label: "מוסדות", on: active === "institutions" },
     { href: "managers", icon: "users", label: "מנהלים וצוות", on: active === "managers" },
+    { href: "provision", icon: "lock", label: "הכנת טלפון כשר", on: active === "provision" },
   ], { label: "מנהל מערכת", title: "כל המוסדות" });
 }
 const main = (html) => { $("main").innerHTML = html; window.scrollTo(0, 0); };
@@ -415,6 +442,7 @@ async function slotCount(instId) {
 
 async function renderOverview() {
   superSide("overview");
+  const at = S.lastHash;
   main(loadingHtml);
   try {
     const [instSnap, onlineSnap] = await Promise.all([
@@ -423,6 +451,7 @@ async function renderOverview() {
     ]);
     const insts = instSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
     const counts = await Promise.all(insts.map((i) => slotCount(i.id)));
+    if (S.lastHash !== at) return; // another page was opened meanwhile
     const total = counts.reduce((a, b) => a + b, 0);
     const capacity = insts.reduce((a, i) => a + (i.maxStudents || 0), 0);
     main(`
@@ -467,11 +496,13 @@ const emptyHtml = (icon, title, sub) => `<div class="empty">${ic(icon)}<b>${esc(
 // ---------------------------------------------------------------------------
 async function renderInstitutions() {
   superSide("institutions");
+  const at = S.lastHash;
   main(loadingHtml);
   try {
     const snap = await getDocs(collection(db, "institutions"));
     const insts = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name, "he"));
     const counts = await Promise.all(insts.map((i) => slotCount(i.id)));
+    if (S.lastHash !== at) return; // another page was opened meanwhile
     main(`
       <div class="page-head"><div><h1>מוסדות</h1><p>כל מוסד מקבל מכסת תלמידים, הרשאות ומפתח שחרור משלו</p></div>
         <div class="actions"><button class="btn" id="btnNewInst">${ic("plus")}מוסד חדש</button></div></div>
@@ -553,9 +584,11 @@ async function deleteInstitution(inst) {
 // ---------------------------------------------------------------------------
 async function renderManagers() {
   superSide("managers");
+  const at = S.lastHash;
   main(loadingHtml);
   try {
     const [mSnap, iSnap] = await Promise.all([getDocs(collection(db, "managers")), getDocs(collection(db, "institutions"))]);
+    if (S.lastHash !== at) return; // another page was opened meanwhile
     const insts = Object.fromEntries(iSnap.docs.map((d) => [d.id, d.data().name]));
     const mgrs = mSnap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (insts[a.instId] || "").localeCompare(insts[b.instId] || "", "he"));
     main(`
@@ -611,6 +644,298 @@ function editManager(m, insts, fixedInstId) {
 }
 
 // ---------------------------------------------------------------------------
+// Super admin: preparing a kosher phone (Device Owner)
+// ---------------------------------------------------------------------------
+// Two ways to do the same thing on a phone that is new or was factory reset: a QR scanned on the
+// welcome screen (6 taps), or a USB cable. Either way the app becomes the phone's Device Owner
+// (locked: no uninstall / factory reset / safe mode) and opens on the chosen institution's
+// registration. App side: app/admin/DeviceOwner.kt.
+// The app itself updates from Google Play; this APK is only for the first install, signed with the
+// key Play uses (keys/keystorereem) so Play can update it afterwards. The checksum is the SHA-256
+// of that key's certificate; it changes only if the signing key does.
+const PROVISION_APK = "https://kosher.reembir.com/downloads/KosherGuard-provision.apk";
+const PROVISION_CERT_SHA256 = "UG1__U5J1byY-tE2kynz_AXsXY1lJmm7_q90CImynEQ";
+const APP_PKG = "com.rb077858.kosherguard";
+const APP_ADMIN = APP_PKG + "/com.kosherguard.filter.admin.AdminReceiver";
+const APP_MAIN = APP_PKG + "/com.kosherguard.filter.ui.MainActivity";
+
+const googleIdOf = (user) => user?.providerData?.find((p) => p.providerId === "google.com")?.uid || "";
+const validGoogleId = (v) => /^[0-9]{6,30}$/.test(v);
+
+/**
+ * Lets the admin pick any Google account and returns {id, email}, without touching the account the
+ * portal itself is signed in with: a second Firebase app, forgotten right after.
+ */
+async function pickGoogleAccount() {
+  const picker = initializeApp(FIREBASE_CONFIG, "picker" + Date.now());
+  const pickAuth = initializeAuth(picker, { persistence: inMemoryPersistence, popupRedirectResolver: browserPopupRedirectResolver });
+  pickAuth.languageCode = "he";
+  try {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+    const res = await signInWithPopup(pickAuth, provider);
+    const picked = { id: googleIdOf(res.user), email: res.user.email || "" };
+    // Firebase opens a user for every account that signs in; this one was only a lookup.
+    if (getAdditionalUserInfo(res)?.isNewUser) await deleteUser(res.user).catch(() => {});
+    else await signOut(pickAuth);
+    return picked;
+  } finally { deleteApp(picker).catch(() => {}); }
+}
+
+/** What the connected phone says about itself, and what stands in the way of preparing it. */
+async function inspectPhone(phone) {
+  const prop = (n) => phone.shell("getprop " + n);
+  const [brand, model, release, sdk] = [await prop("ro.product.manufacturer"), await prop("ro.product.model"), await prop("ro.build.version.release"), +(await prop("ro.build.version.sdk"))];
+  const owners = await phone.shell("dpm list-owners"); // Android 12+; older ones: from the service's own dump
+  const owner = owners.match(/admin=([\w.]+)\/[^\n]*DeviceOwner/)?.[1]
+    || (await phone.shell("dumpsys device_policy")).match(/Device Owner:\s*admin=ComponentInfo\{([\w.]+)\//)?.[1] || "";
+  const accounts = Math.max(0, ...[...(await phone.shell("dumpsys account")).matchAll(/Accounts: (\d+)/g)].map((m) => +m[1]));
+  const users = ((await phone.shell("pm list users")).match(/UserInfo\{/g) || []).length;
+  const problems = [];
+  if (owner && owner !== APP_PKG) problems.push("הטלפון כבר מנוהל על ידי אפליקציה אחרת. צריך לאפס אותו להגדרות יצרן.");
+  if (!owner && accounts) problems.push(`יש בטלפון ${accounts === 1 ? "חשבון אחד" : accounts + " חשבונות"} (Google או אחר). מסירים אותם בהגדרות > חשבונות, או מאפסים את הטלפון ומדלגים על הוספת חשבון.`);
+  if (!owner && users > 1) problems.push("יש בטלפון משתמש נוסף או פרופיל עבודה (למשל תיקייה מאובטחת). צריך להסיר אותו.");
+  if (sdk < 26) problems.push("גרסת ה-Android ישנה מדי (צריך 8 ומעלה).");
+  return { name: `${brand} ${model}`.trim(), release, ready: owner === APP_PKG, problems };
+}
+
+/** Installs the app, makes it the Device Owner and opens the registration. [step] reports progress. */
+async function preparePhone(phone, info, link, step) {
+  if (!info.ready) {
+    step(0, "מוריד את האפליקציה");
+    const res = await fetch("../downloads/KosherGuard-provision.apk", { cache: "no-cache" });
+    if (!res.ok) throw new Error("קובץ האפליקציה לא נמצא באתר");
+    const apk = new Uint8Array(await res.arrayBuffer());
+    const tmp = "/data/local/tmp/kosherguard.apk";
+    step(1, "מעביר לטלפון");
+    await phone.push(apk, tmp, (p) => step(1, `מעביר לטלפון · ${Math.round(p * 100)}%`));
+    step(2, "מתקין");
+    const installed = await phone.shell(`pm install -r -g ${tmp}`);
+    await phone.shell("rm -f " + tmp);
+    if (!/Success/.test(installed)) throw new Error("ההתקנה נכשלה: " + installed.slice(0, 200));
+    step(3, "נועל את הטלפון");
+    const owned = await phone.shell("dpm set-device-owner " + APP_ADMIN + " 2>&1");
+    if (!/Success/.test(owned)) {
+      throw new Error((/account/i.test(owned) ? "יש עדיין חשבון בטלפון. מסירים אותו ומנסים שוב. " : "Android סירב לנעול את הטלפון. מאפסים אותו להגדרות יצרן ומנסים שוב בלי להוסיף חשבון. ") + owned.split("\n")[0].slice(0, 160));
+    }
+  }
+  step(4, "פותח את הרישום");
+  await phone.shell(`am start -a android.intent.action.VIEW -d '${link.replace(/'/g, "%27")}' -n ${APP_MAIN}`);
+}
+
+async function renderProvision(instId) {
+  superSide("provision");
+  const at = S.lastHash;
+  main(loadingHtml);
+  const insts = (await getDocs(collection(db, "institutions"))).docs.map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (a.name || "").localeCompare(b.name || "", "he"));
+  if (S.lastHash !== at) return; // another page was opened meanwhile
+  if (!insts.length) return main(head("הכנת טלפון כשר", "") + emptyHtml("building", "אין עדיין מוסדות", "קודם מוסיפים מוסד לימודים"));
+  const canUsb = !!navigator.usb;
+  main(head("הכנת טלפון כשר", "לטלפון חדש או אחרי איפוס להגדרות יצרן, בלי חשבון Google. רק הסרת הטלפון מרשימת המכשירים משחררת אותו.") + `
+    <div class="stack">
+      <div class="grid-2" style="align-items:start">
+        <div class="panel"><div class="panel-head"><h2>לאיזה מוסד לימודים</h2></div><div class="panel-body stack" style="gap:12px">
+          <select class="input" id="kpInst" aria-label="מוסד לימודים"><option value="">בחירה…</option>${insts.map((i) => `<option value="${esc(i.id)}">${esc(i.name || i.id)}</option>`).join("")}</select>
+          <div class="muted small" id="kpQuota"></div></div></div>
+        <div class="panel"><div class="panel-head"><h2>הגנת איפוס: חשבון Google</h2></div><div class="panel-body stack" style="gap:12px">
+          <button type="button" class="btn ghost" id="kpGoogle">${ic("users")}בחירת חשבון Google</button>
+          <input class="input ltr mono" id="kpFrp" inputmode="numeric" placeholder="מזהה החשבון (מספר ארוך)" aria-label="מזהה חשבון Google">
+          <div class="muted small" id="kpFrpStatus"></div>
+          <button type="button" class="btn sm" id="kpFrpSave" hidden>${ic("shield")}שמירה למוסד הלימודים</button></div></div>
+      </div>
+      <div class="seg" role="tablist"><button type="button" role="tab" data-way="qr">${ic("qr")}ברקוד</button><button type="button" role="tab" data-way="usb">${ic("phone")}כבל USB</button></div>
+      <div class="panel" id="wayQr"><div class="panel-body grid-2" style="align-items:start">
+        <div class="stack"><div class="qr-box" id="kpQr"></div><button type="button" class="btn ghost" id="kpDl">${ic("download")}הורדת הברקוד</button></div>
+        <div class="stack">
+          <ol class="steps" style="gap:10px"><li><h4>מדליקים את הטלפון</h4><p>נשארים במסך הפתיחה הראשון.</p></li><li><h4>מקישים 6 פעמים על מקום ריק</h4><p>נפתחת סריקת ברקוד.</p></li><li><h4>סורקים את הברקוד</h4><p>הטלפון מוריד את מסנן כשר, ננעל ונפתח על הרישום.</p></li></ol>
+          <div class="field"><label>רשת Wi-Fi (לא חובה)</label><input class="input ltr" id="kpSsid" placeholder="SSID" autocomplete="off"></div>
+          <div class="field"><label>סיסמת Wi-Fi</label><input class="input ltr" id="kpPass" type="password" autocomplete="new-password"></div>
+          <div class="field"><label>אבטחה</label><select class="input" id="kpSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="NONE">ללא סיסמה</option><option value="WEP">WEP</option></select></div>
+          <p class="muted small" style="margin:0">הסיסמה נכנסת רק לברקוד ולא נשמרת. אל תשתפו ברקוד שיש בו סיסמת Wi-Fi.</p></div>
+      </div></div>
+      <div class="panel" id="wayUsb" hidden><div class="panel-body grid-2" style="align-items:start">
+        <div class="stack" style="gap:14px">
+          ${canUsb ? `<div class="usb-state" id="usbState" aria-live="polite"></div>
+          <div class="row-actions"><button type="button" class="btn ghost" id="usbConnect">${ic("phone")}חיבור טלפון</button><button type="button" class="btn green" id="usbGo" hidden>${ic("lock")}התקנה ונעילה</button></div>
+          <ol class="usb-steps" id="usbSteps" hidden>${["הורדת האפליקציה", "העברה לטלפון", "התקנה", "נעילת הטלפון", "פתיחת הרישום"].map((t) => `<li>${t}</li>`).join("")}</ol>`
+            : `<div class="callout">${ic("info")}<div>חיבור בכבל עובד מהמחשב, בדפדפן Chrome או Edge. פתחו שם את העמוד הזה.</div></div>`}
+        </div>
+        <div class="stack">
+          <ol class="steps" style="gap:10px"><li><h4>עוברים את ההגדרה הראשונית</h4><p>מדלגים על הוספת חשבון Google.</p></li><li><h4>מפעילים ניפוי באגים ב-USB</h4><p>הגדרות > מידע על הטלפון > 7 הקשות על "מספר Build". אחר כך באפשרויות למפתחים מפעילים "ניפוי באגים ב-USB".</p></li><li><h4>מחברים בכבל ולוחצים "חיבור טלפון"</h4><p>בטלפון מאשרים "לאפשר ניפוי באגים ב-USB?". הניפוי נכבה לבד בסוף ההרשמה.</p></li></ol>
+          <details class="faq" style="margin:0"><summary>הטלפון לא מופיע או לא מתחבר?</summary><p>סוגרים את Android Studio וכל תוכנת ADB במחשב, ומריצים <code dir="ltr">adb kill-server</code>. ב-Windows צריך לפעמים להתקין את מנהל ההתקן (USB Driver) של יצרן הטלפון. בדקו גם שהכבל מעביר נתונים ולא רק טוען.</p></details></div>
+      </div></div>
+    </div>`);
+
+  let inst = null, link = "", email = "", chosen = false; // chosen: an account picked or typed here
+  const frp = () => $("kpFrp").value.trim();
+  const saved = () => (inst?.frpAccounts || [])[0] || "";
+  const mine = googleIdOf(S.user);
+
+  // ---- QR ----
+  const payload = () => {
+    const extras = { kg_join_link: link };
+    if (validGoogleId(frp())) extras.kg_frp_account = frp();
+    const p = {
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": APP_ADMIN,
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": PROVISION_APK,
+      "android.app.extra.PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM": PROVISION_CERT_SHA256,
+      "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
+      "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE": extras,
+    };
+    const ssid = $("kpSsid").value.trim();
+    if (ssid) {
+      p["android.app.extra.PROVISIONING_WIFI_SSID"] = ssid;
+      p["android.app.extra.PROVISIONING_WIFI_SECURITY_TYPE"] = $("kpSec").value;
+      if ($("kpSec").value !== "NONE") p["android.app.extra.PROVISIONING_WIFI_PASSWORD"] = $("kpPass").value;
+    }
+    return JSON.stringify(p);
+  };
+  const badId = () => !!frp() && !validGoogleId(frp());
+  const draw = () => {
+    const ok = !!link && !badId();
+    $("kpDl").disabled = !ok;
+    try { $("kpQr").innerHTML = ok ? makeQr(payload()).createSvgTag({ cellSize: 4, margin: 6 }) : `<span class="muted">${link ? "מזהה חשבון Google לא תקין" : "בחרו מוסד לימודים"}</span>`; }
+    catch { $("kpQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
+    const differs = !!inst && frp() !== saved() && !badId();
+    $("kpFrpSave").hidden = !differs;
+    $("kpFrpStatus").textContent = badId() ? "מזהה חשבון Google הוא מספר ארוך, לא כתובת מייל."
+      : (frp() ? `${email ? email + ". " : ""}טלפון שאופס ממצב השחזור ידרוש את החשבון הזה (Android 11 ומעלה). ` : "בלי חשבון, מי שמאפס את הטלפון ממצב השחזור יכול להגדיר אותו מחדש. ")
+        + (!inst ? "" : !differs ? (frp() ? "שמור במוסד הלימודים." : "") : "עוד לא נשמר: אחרי הרישום הטלפון עובר לחשבון ששמור במוסד הלימודים.");
+    usbDraw();
+  };
+  const saveFrp = async () => {
+    if (!inst || badId() || frp() === saved()) return true;
+    if (saved() && !confirm(`להחליף את חשבון הגנת האיפוס של ${inst.name}? ההחלפה תחול גם על כל הטלפונים הכשרים שכבר רשומים שם.`)) return false;
+    const list = frp() ? [frp()] : [];
+    await updateDoc(doc(db, "institutions", inst.id), { frpAccounts: list });
+    inst.frpAccounts = list;
+    toast(list.length ? "חשבון הגנת האיפוס נשמר" : "הגנת האיפוס בוטלה");
+    draw();
+    return true;
+  };
+  $("kpFrpSave").onclick = () => saveFrp().catch(fail);
+  $("kpGoogle").onclick = async () => {
+    try {
+      const picked = await pickGoogleAccount();
+      if (!validGoogleId(picked.id)) return toast("לא הצלחנו לקרוא את מזהה החשבון", true);
+      $("kpFrp").value = picked.id;
+      chosen = true;
+      email = picked.email;
+      draw();
+      toast("המזהה הוחלף לחשבון " + picked.email);
+      await saveFrp();
+    } catch (e) { if (!/popup-closed|cancelled-popup/.test(e.code || "")) toast(authMsg(e), true); }
+  };
+  $("kpFrp").oninput = () => { email = ""; chosen = !!frp(); draw(); };
+  ["kpSsid", "kpPass", "kpSec"].forEach((id) => { $(id).oninput = draw; });
+  $("kpDl").onclick = () => downloadQr(payload(), `kosher-phone-${inst.id}.png`);
+
+  const choose = async (id) => {
+    inst = null; link = ""; $("kpQuota").textContent = "";
+    const picked = insts.find((i) => i.id === id);
+    if (picked) {
+      S.inst = picked; S.keys = null; // getKeys reads the current institution
+      const [keys, used] = await Promise.all([getKeys(), slotCount(id)]);
+      if ($("kpInst")?.value !== id) return; // another one was chosen meanwhile
+      if (keys) {
+        ensureSlotKeys(picked);
+        inst = picked; link = joinLink(picked, keys);
+        const left = Math.max(0, (picked.maxStudents || 0) - used);
+        $("kpQuota").textContent = left ? `נותרו ${left} מקומות מתוך ${picked.maxStudents}` : "המכסה מלאה: הטלפון יינעל אבל לא יוכל להירשם. קודם מגדילים את המכסה.";
+        if (!chosen) { $("kpFrp").value = saved() || mine; email = frp() && frp() === mine ? S.email : ""; }
+      }
+    }
+    draw();
+  };
+  $("kpInst").onchange = (e) => choose(e.target.value).catch(fail);
+
+  // ---- USB ----
+  let phone = null, info = null, busy = false, adb = null, stopped = false;
+  const usbSay = (html, cls = "") => { const el = $("usbState"); if (el) { el.className = "usb-state " + cls; el.innerHTML = html; } };
+  function usbDraw() { if ($("usbGo")) $("usbGo").hidden = busy || !phone || !info || !!info.problems.length || !link || badId(); }
+  const connectTo = async (device) => {
+    if (busy || phone || !device) return;
+    busy = true; info = null; usbDraw();
+    usbSay(`<b>${esc(device.name || "טלפון")}</b><span>מתחבר… אם מופיעה בטלפון השאלה "לאפשר ניפוי באגים ב-USB?", מאשרים.</span>`);
+    try {
+      const opened = await adb.open(device);
+      if (stopped) return opened.close();
+      phone = opened;
+      opened.disconnected.catch(() => {}).then(() => {
+        if (phone !== opened) return;
+        phone = info = null; usbDraw();
+        if (!busy) usbSay("<b>הטלפון נותק</b><span>מחברים שוב בכבל.</span>");
+      });
+      info = await inspectPhone(opened);
+      usbSay(`<b>${esc(info.name)} · Android ${esc(info.release)}</b>` + (info.problems.length ? info.problems.map((p) => `<span>${esc(p)}</span>`).join("")
+        : `<span>${info.ready ? "מסנן כשר כבר נועל את הטלפון. אפשר לפתוח בו את הרישום." : link ? "מוכן להתקנה." : "מוכן. בחרו מוסד לימודים למעלה."}</span>`), info.problems.length ? "bad" : "ok");
+    } catch (e) {
+      console.warn("usb", e);
+      phone?.close?.(); phone = null;
+      usbSay(`<b>לא הצלחנו להתחבר</b><span>${adb.isBusy(e) ? "תוכנה אחרת במחשב משתמשת בטלפון. סוגרים את Android Studio או מריצים adb kill-server, ומנסים שוב."
+        : e.name === "SecurityError" ? "Windows לא מאפשר גישה לטלפון. צריך להתקין את מנהל ההתקן (USB Driver) של היצרן."
+        : "מנתקים ומחברים את הכבל, מאשרים בטלפון ומנסים שוב."}</span>`, "bad");
+    } finally { busy = false; usbDraw(); }
+  };
+  const findPhone = async () => {
+    try {
+      adb ||= await import("../vendor/adb.js?v=1");
+      const [first] = await adb.connected();
+      if (first) await connectTo(first);
+      else if (!phone && !busy) usbSay("<b>אין טלפון מחובר</b><span>מחברים בכבל ולוחצים \"חיבור טלפון\".</span>");
+    } catch (e) { console.warn("usb", e); usbSay("<b>החיבור בכבל לא נטען</b><span>רעננו את העמוד.</span>", "bad"); }
+  };
+  if (canUsb) {
+    const plugged = () => { if (!$("wayUsb").hidden) setTimeout(findPhone, 500); };
+    navigator.usb.addEventListener("connect", plugged);
+    S.subs.push(() => { stopped = true; navigator.usb.removeEventListener("connect", plugged); phone?.close?.(); phone = null; });
+    $("usbConnect").onclick = async () => {
+      try {
+        if (!adb) return findPhone();
+        const old = phone; phone = null; old?.close?.();
+        const device = await adb.choose();
+        if (device) await connectTo(device); else if (old) findPhone();
+      } catch (e) { fail(e); }
+    };
+    $("usbGo").onclick = async () => {
+      const steps = [...$("usbSteps").children], names = steps.map((li) => li.textContent);
+      busy = true; usbDraw(); $("usbConnect").disabled = $("kpInst").disabled = true;
+      let at = 0;
+      try {
+        // Over USB the phone learns the account from the institution once it registers.
+        if (!await saveFrp()) return;
+        $("usbSteps").hidden = false;
+        steps.forEach((li) => { li.className = ""; });
+        await preparePhone(phone, info, link, (n, text) => {
+          at = n;
+          steps.forEach((li, i) => { li.className = i < n ? "done" : i === n ? "now" : ""; li.textContent = i === n ? text : names[i]; });
+        });
+        steps.forEach((li, i) => { li.className = "done"; li.textContent = names[i]; });
+        info.ready = true;
+        usbSay(`<b>${esc(info.name)} מוכן</b><span>ממשיכים בטלפון: שם, כיתה והרשאות.</span>`, "ok");
+      } catch (e) {
+        console.warn("prepare", e);
+        steps[at].className = "bad";
+        usbSay(`<b>ההכנה נעצרה</b><span>${esc(e.message || String(e))}</span>`, "bad");
+      } finally { busy = false; usbDraw(); if ($("usbConnect")) $("usbConnect").disabled = $("kpInst").disabled = false; }
+    };
+  }
+
+  const ways = document.querySelectorAll("[data-way]");
+  const show = (way) => {
+    ways.forEach((b) => { b.classList.toggle("on", b.dataset.way === way); b.setAttribute("aria-selected", b.dataset.way === way); });
+    $("wayQr").hidden = way !== "qr"; $("wayUsb").hidden = way !== "usb";
+    if (way === "usb" && canUsb && !phone) findPhone();
+  };
+  ways.forEach((b) => (b.onclick = () => show(b.dataset.way)));
+  show("qr");
+  draw();
+  const start = insts.length === 1 ? insts[0].id : instId;
+  if (start && insts.some((i) => i.id === start)) { $("kpInst").value = start; await choose(start); }
+}
+
+// ---------------------------------------------------------------------------
 // Institution workspace
 // ---------------------------------------------------------------------------
 const INST_TABS = [
@@ -619,7 +944,7 @@ const INST_TABS = [
   { id: "time", icon: "clock", label: "זמני מסך" },
   { id: "game", icon: "trophy", label: "מצב משחק" },
   { id: "policy", icon: "sliders", label: "מה חסום" },
-  { id: "ai", icon: "spark", label: "סינון חכם (AI)" },
+  { id: "web", icon: "globe", label: "סינון אתרים" },
   { id: "store", icon: "store", label: "החנות הכשרה" },
   { id: "enroll", icon: "qr", label: "רישום מכשיר" },
   { id: "codes", icon: "key", label: "קודי שחרור" },
@@ -657,7 +982,7 @@ const TAB_RENDER = {
   enroll: renderEnroll,
   policy: renderPolicy,
   store: renderStore,
-  ai: renderAi,
+  web: renderWeb,
   codes: renderCodes,
   staff: renderStaff,
   info: renderInfo,
@@ -1064,17 +1389,20 @@ function updateDrawer(d) {
   $("dTitle").textContent = d.studentName || d.label || "מכשיר";
   $("dSt").className = "st " + (isLive(d) ? "live" : isOnline(d) ? "on" : "");
   const p = d.protection || {};
+  const skipped = d.protectionSkipped || [];
+  const perm = (key) => skipped.includes(key) ? '<span class="muted">לא נדרש</span>' : yes(p[key]);
   const yes = (v) => v === true ? '<span class="yes">פעיל</span>' : v === false ? '<span style="color:var(--danger);font-weight:700">כבוי</span>' : "—";
   const iss = deviceIssues(d);
   // The local changes and the phone's alert get boxes of their own below, each with its button.
-  const others = iss.filter((x) => !x.startsWith("שונה ידנית") && !(openAlert(d) && x.startsWith(d.lastAlert.text)));
+  const others = iss.filter((x) => !x.startsWith("שונה ידנית") && !(openAlert(d) && (x.startsWith(d.lastAlert.text) || d.lastAlert.text.startsWith(x))));
   $("dIssues").innerHTML = (d.manualLock === true ? `<div class="callout danger" style="margin-bottom:10px">${ic("lock")}<div style="flex:1"><b>המכשיר נעול ידנית.</b>
       <span class="small muted">הוא יישאר נעול עד שתפתחו אותו ("פתיחת המכשיר" בפקודות מרחוק).</span></div></div>` : "") + (others.length ? `<div class="callout danger">${ic("shield")}<div><b>בעיות הגנה:</b> ${esc(others.join(" · "))}</div></div>` : "") +
     (d.localChanges?.length ? `<div class="callout warn">${ic("sliders")}<div style="flex:1"><b>הגדרות ששונו ידנית בטלפון:</b> ${esc(localChangesText(d))}.
       <br><span class="small muted">הטלפון לא פועל כרגע לפי מדיניות מוסד הלימודים בנושאים האלה.</span>
       ${can("remoteCommands") ? `<div style="margin-top:10px"><button class="btn sm" id="dRestorePolicy">${ic("sync")}החזרה למדיניות מוסד הלימודים</button></div>` : ""}</div></div>` : "") +
     (openAlert(d) ? `<div class="callout warn" style="margin-top:10px">${ic("info")}<div style="flex:1"><b>${esc(d.lastAlert.text)}</b> <span class="small muted">${esc(ago(d.lastAlert.at))}</span>
-      <div style="margin-top:10px"><button class="btn sm ghost" id="dAlertDone">טופל, להסיר את ההתראה</button></div></div></div>` : "");
+      ${alertPermission(d.lastAlert) ? '<br><span class="small muted">ההתראה תיעלם לבד ברגע שההרשאה תופעל שוב בטלפון.</span>'
+        : '<div style="margin-top:10px"><button class="btn sm ghost" id="dAlertDone">טופל, להסיר את ההתראה</button></div>'}</div></div>` : "");
   const alertDone = $("dAlertDone");
   if (alertDone) alertDone.onclick = () => updateDoc(doc(db, "devices", d.id), { alertHandledAt: serverTimestamp() }).then(() => toast("ההתראה הוסרה"), fail);
   const restore = $("dRestorePolicy");
@@ -1100,12 +1428,12 @@ function updateDrawer(d) {
     ["דגם", [d.manufacturer, d.model].filter(Boolean).join(" ") || "—"],
     ["אנדרואיד / גרסה", `${d.androidVersion || "?"} / ${d.appVersion || "?"}`],
     ["סינון", d.filteringEnabled === false ? '<span style="color:var(--danger);font-weight:700">כבוי</span>' : '<span class="yes">פעיל</span>'],
-    ["נגישות", yes(p.accessibility)],
-    ["VPN תוכן", yes(p.vpn)],
-    ["מנהל מכשיר", yes(p.deviceAdmin)],
-    ["הצגה מעל אפליקציות", yes(p.overlay)],
-    ["נתוני שימוש", yes(p.usage)],
-    ["התראות", yes(p.notifications)],
+    ["נגישות", perm("accessibility")],
+    ["VPN תוכן", perm("vpn")],
+    ["מנהל מכשיר", perm("deviceAdmin")],
+    ["הצגה מעל אפליקציות", perm("overlay")],
+    ["נתוני שימוש", perm("usage")],
+    ["התראות", perm("notifications")],
     ["שעון", p.clock === false ? '<span style="color:var(--danger);font-weight:700">שונה ידנית</span>' : p.clock === true ? '<span class="yes">תקין</span>' : "—"],
     ["תווית מכשיר", `<span class="mono">${esc(d.label || "—")}</span>`],
     ["נרשם", fmtDateTime(d.enrolledAt)],
@@ -1184,6 +1512,7 @@ function renderHome() {
           <a href="#/inst/${inst.id}/enroll">${ic("qr")}<span>רישום מכשיר</span></a>
           <a href="#/inst/${inst.id}/time">${ic("clock")}<span>זמני מסך</span></a>
           <a href="#/inst/${inst.id}/policy">${ic("sliders")}<span>מה חסום</span></a>
+          <a href="#/inst/${inst.id}/web">${ic("globe")}<span>סינון אתרים</span></a>
           <a href="#/inst/${inst.id}/store">${ic("store")}<span>החנות הכשרה</span></a>
           ${can("remoteCommands") ? `<button id="hMsgAll">${ic("msg")}<span>הודעה לתלמידים</span></button>` : ""}
           <a href="#/inst/${inst.id}/codes">${ic("key")}<span>קוד שחרור</span></a>
@@ -1208,7 +1537,7 @@ function renderHome() {
       <a class="card stat link" href="#/inst/${inst.id}/devices"><small>בגרסה ישנה</small><b>${outdated.length}</b></a>`;
     $("hSteps").innerHTML = all.length ? "" : `<div class="panel" style="margin-bottom:22px"><div class="panel-head"><h2>שלושה צעדים ואתם מוכנים</h2></div><div class="panel-body">
       <ol class="steps" style="gap:10px">
-        <li><h4>קובעים מה חסום</h4><p><a href="#/inst/${inst.id}/policy">בוחרים חבילת סינון</a>, ואם רוצים גם <a href="#/inst/${inst.id}/time">זמני מסך</a>.</p></li>
+        <li><h4>קובעים מה חסום</h4><p><a href="#/inst/${inst.id}/policy">בוחרים חבילת סינון</a> ו<a href="#/inst/${inst.id}/web">סינון אתרים</a>, ואם רוצים גם <a href="#/inst/${inst.id}/time">זמני מסך</a>.</p></li>
         <li><h4>בוחרים מה בחנות</h4><p><a href="#/inst/${inst.id}/store">החנות הכשרה</a> כבר מלאה. אפשר לכבות מה שלא מתאים.</p></li>
         <li><h4>רושמים טלפון ראשון</h4><p>שולחים לתלמידים את <a href="#/inst/${inst.id}/enroll">קישור הרישום</a>, או שהם סורקים את הברקוד במצלמה.</p></li>
       </ol></div></div>`;
@@ -2003,9 +2332,7 @@ async function renderEnroll() {
             <li><h4>שם וכיתה</h4><p>האפליקציה נפתחת ישר למסך הרישום. מקלידים שם וכיתה, והטלפון מופיע מיד ברשימת המכשירים.</p></li>
             <li><h4>הרשאות</h4><p>מאשרים את ההרשאות שהאפליקציה מבקשת, וזהו.</p></li>
           </ol></div></div>
-        ${S.isSuper ? kosherPhonePanelHtml() : ""}
       </div></div>`);
-  if (S.isSuper) wireKosherPhonePanel(link, inst);
   try { $("enrollQr").innerHTML = makeQr(link).createSvgTag({ cellSize: 6, margin: 6 }); }
   catch { $("enrollQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
   $("btnDlQr").onclick = () => downloadQr(link, `kosherguard-${inst.id}.png`);
@@ -2013,83 +2340,6 @@ async function renderEnroll() {
   $("joinLink").onclick = (e) => e.target.select();
   const sh = $("btnShareLink");
   if (sh) sh.onclick = () => navigator.share({ title: `רישום ל${inst.name ? "מסנן כשר · " + inst.name : "מסנן כשר"}`, text: "קישור להתקנת מסנן כשר ולרישום הטלפון:", url: link }).catch(() => {});
-}
-
-// ----- Kosher phone (Device Owner) provisioning — system admin only -----------------
-// A QR scanned on a factory-fresh phone's welcome screen (6 taps): the phone downloads the app,
-// makes it its Device Owner (locked: no uninstall / factory reset / safe mode), then opens on this
-// institution's registration. App side: app/admin/DeviceOwner.kt. The checksum is the SHA-256 of
-// the release signing certificate; it changes only if the signing key does.
-const PROVISION_APK = "https://kosher.reembir.com/downloads/KosherGuard.apk";
-const PROVISION_CERT_SHA256 = "U9tAIiq6PH6IaDxarv0MT8lFYWwNnyvJDw1neUUTYNc";
-
-function kosherPhonePanelHtml() {
-  return `<div class="panel"><div class="panel-head"><h2>הכנת טלפון כשר (מנהל מערכת בלבד)</h2></div><div class="panel-body stack">
-    <p class="muted small" style="margin:0">טלפון חדש או אחרי איפוס להגדרות יצרן, בלי חשבון Google: במסך הפתיחה הראשון מקישים 6 פעמים על מקום ריק, וסורקים את הברקוד הזה. הטלפון מוריד את מסנן כשר, ננעל (אי אפשר להסיר, לאפס או להיכנס למצב בטוח) ונפתח על הרישום למוסד הזה. רק הסרת הטלפון מרשימת המכשירים משחררת אותו.</p>
-    <div class="field"><label>הגנת איפוס: מזהה חשבון Google של מנהל המערכת</label>
-      <div style="display:flex;gap:8px"><input class="input ltr mono" id="kpFrp" inputmode="numeric" placeholder="מספר ארוך, לא כתובת מייל" style="flex:1;min-width:0">
-      <button class="btn ghost" id="btnKpFrpSave">${ic("shield")}שמירה למוסד</button></div>
-      <div class="muted small" id="kpFrpStatus" style="margin-top:4px"></div></div>
-    <div class="field"><label>רשת Wi-Fi (לא חובה)</label><input class="input ltr" id="kpSsid" placeholder="SSID" autocomplete="off"></div>
-    <div class="field"><label>סיסמת Wi-Fi</label><input class="input ltr" id="kpPass" type="password" autocomplete="new-password"></div>
-    <div class="field"><label>אבטחה</label><select class="input" id="kpSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="NONE">ללא סיסמה</option><option value="WEP">WEP</option></select></div>
-    <div class="qr-box" id="kpQr"></div>
-    <button class="btn ghost" id="btnKpDl">${ic("download")}הורדת הברקוד</button>
-    <p class="muted small" style="margin:0">הסיסמה לא נשמרת ולא נשלחת לשום מקום, היא נכנסת רק לברקוד. אל תשתפו ברקוד שיש בו סיסמת Wi-Fi.</p>
-  </div></div>`;
-}
-
-const myGoogleId = () => S.user?.providerData?.find((p) => p.providerId === "google.com")?.uid || "";
-const validGoogleId = (v) => /^[0-9]{6,30}$/.test(v);
-
-function wireKosherPhonePanel(joinLink, inst) {
-  // Factory reset protection: after a reset from recovery mode, only this Google account can set the
-  // phone up again. Saved on the institution doc (phones already provisioned pick it up) and put in
-  // the QR (new phones have it from the first minute). App side: DeviceOwner.setFrp.
-  const saved = (inst.frpAccounts || [])[0] || "";
-  $("kpFrp").value = saved || myGoogleId();
-  const showStatus = () => {
-    const cur = (S.inst.frpAccounts || [])[0] || "";
-    $("kpFrpStatus").textContent = cur
-      ? `פעיל בטלפונים הכשרים של המוסד (חשבון ${cur}${cur === myGoogleId() ? ", החשבון שמחובר עכשיו" : ""}). טלפון שאופס ממצב השחזור ידרוש את החשבון הזה. דורש Android 11 ומעלה.`
-      : (myGoogleId() ? "עוד לא נשמר למוסד. מולא אוטומטית מחשבון ה-Google שמחובר לפורטל." : "התחברו לפורטל עם Google כדי למלא את המזהה אוטומטית.");
-  };
-  showStatus();
-  $("btnKpFrpSave").onclick = async () => {
-    const v = $("kpFrp").value.trim();
-    if (v && !validGoogleId(v)) return toast("מזהה חשבון Google הוא מספר ארוך, לא כתובת מייל", true);
-    try {
-      await updateDoc(doc(db, "institutions", inst.id), { frpAccounts: v ? [v] : [] });
-      S.inst.frpAccounts = v ? [v] : [];
-      showStatus();
-      toast(v ? "הגנת האיפוס נשמרה" : "הגנת האיפוס בוטלה");
-    } catch (e) { toast("השמירה נכשלה: " + e.message, true); }
-  };
-  const payload = () => {
-    const p = {
-      "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "com.kosherguard.filter/com.kosherguard.filter.admin.AdminReceiver",
-      "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": PROVISION_APK,
-      "android.app.extra.PROVISIONING_DEVICE_ADMIN_SIGNATURE_CHECKSUM": PROVISION_CERT_SHA256,
-      "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
-      "android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE": { kg_join_link: joinLink },
-    };
-    const frp = $("kpFrp").value.trim();
-    if (validGoogleId(frp)) p["android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE"].kg_frp_account = frp;
-    const ssid = $("kpSsid").value.trim();
-    if (ssid) {
-      p["android.app.extra.PROVISIONING_WIFI_SSID"] = ssid;
-      p["android.app.extra.PROVISIONING_WIFI_SECURITY_TYPE"] = $("kpSec").value;
-      if ($("kpSec").value !== "NONE") p["android.app.extra.PROVISIONING_WIFI_PASSWORD"] = $("kpPass").value;
-    }
-    return JSON.stringify(p);
-  };
-  const draw = () => {
-    try { $("kpQr").innerHTML = makeQr(payload()).createSvgTag({ cellSize: 4, margin: 6 }); }
-    catch { $("kpQr").innerHTML = '<span class="muted">לא ניתן ליצור ברקוד</span>'; }
-  };
-  ["kpSsid", "kpPass", "kpSec", "kpFrp"].forEach((id) => { $(id).oninput = draw; });
-  $("btnKpDl").onclick = () => downloadQr(payload(), `kosher-phone-${inst.id}.png`);
-  draw();
 }
 
 // ----- Policy -------------------------------------------------------------
@@ -2175,7 +2425,6 @@ async function renderPolicy(scopeParam) {
 
   if (kind !== "school") {
     const s = data.settings || {};
-    const adState = s.adBlock === true ? "on" : s.adBlock === false ? "off" : "inherit";
     main(head("מה חסום", `${esc(title)} · נוסף על המדיניות של כל מוסד הלימודים`,
       ro ? '<span class="pill warn">צפייה בלבד</span>'
         : `${snap.exists() ? `<button class="btn ghost" id="btnClearScope">${ic("trash")}ביטול ההגדרות האלה</button>` : ""}`) + scopeBar + `
@@ -2185,10 +2434,6 @@ async function renderPolicy(scopeParam) {
           ${appsPanel("אפליקציות חסומות נוספות")}
           ${sitesPanel("אתרים חסומים נוספים", "כתובת אתר, למשל youtube.com. נחסמים גם כל תתי-האתרים שלו.")}
         </div>
-        <div class="panel"><div class="panel-head"><h2>חוסם פרסומות</h2></div><div class="panel-body grid-3" style="gap:10px">
-          ${[["inherit", "כמו במוסד הלימודים", "לפי ההגדרה של כל מוסד הלימודים"], ["on", "מופעל", "חוסם פרסומות ואתרים לא ראויים"], ["off", "כבוי", "בלי חוסם פרסומות"]].map(([v, t, d]) =>
-            `<label class="check"><input type="radio" name="adBlock" value="${v}" ${adState === v ? "checked" : ""}><span><b>${t}</b><small>${d}</small></span></label>`).join("")}
-        </div></div>
         ${datalist}
       </form>`);
     const getApps = chipEditor($("appsBox"), "apps", s.customAppPackages || [], ro, changed);
@@ -2196,11 +2441,10 @@ async function renderPolicy(scopeParam) {
     bindScopeBar(go2);
     if (ro) { $("pol").querySelectorAll("input").forEach((x) => (x.disabled = true)); return; }
     mark = saveBar(async () => {
-      const ad = $("pol").adBlock.value;
       // Starts from what's there: the screen-time settings of this layer live in the same map.
       const settings = { ...s, customAppPackages: getApps(), blockedDomains: getSites() };
-      delete settings.adBlock;
-      if (ad !== "inherit") settings.adBlock = ad === "on";
+      delete settings.adBlock; // chosen once, for everybody (tab "סינון אתרים")
+      delete settings.aiStrict;
       await setDoc(doc(db, "institutions", S.inst.id, "public", docId), {
         scope: kind, target, settings, updatedAt: serverTimestamp(), updatedBy: S.email,
       }, { mergeFields: ["scope", "target", "settings", "updatedAt", "updatedBy"] }); // keeps a pending "update" request
@@ -2223,7 +2467,8 @@ async function renderPolicy(scopeParam) {
   const tel = { ...DEFAULT_TELEMETRY, ...policy.telemetry };
   main(head("מה חסום", `כל מוסד הלימודים · גרסה ${policy.version || 0}${policy.updatedBy ? " · עודכנה על ידי " + esc(policy.updatedBy) : ""}`,
     ro ? '<span class="pill warn">צפייה בלבד</span>' : "") + scopeBar + `
-    <div class="sec-nav"><a href="#" data-sec="secProfile">חבילת סינון</a><a href="#" data-sec="secApps">אפליקציות</a><a href="#" data-sec="secSites">אתרים</a><a href="#" data-sec="secStores">חנויות</a><a href="#" data-sec="secMore">עדכונים ודיווח</a>
+    <div class="sec-nav"><a href="#" data-sec="secProfile">חבילת סינון</a><a href="#" data-sec="secApps">אפליקציות</a><a href="#" data-sec="secStores">חנויות</a><a href="#" data-sec="secPerms">הרשאות</a><a href="#" data-sec="secMore">עדכונים ודיווח</a>
+      <a href="#/inst/${S.inst.id}/web">${ic("globe", 'style="width:15px;height:15px"')}סינון אתרים</a>
       <a href="#/inst/${S.inst.id}/time">${ic("clock", 'style="width:15px;height:15px"')}זמני מסך</a></div>
     <form id="pol" class="stack">
       <label class="check"><input type="checkbox" name="filteringEnabled" ${s.filteringEnabled ? "checked" : ""}><span><b>הסינון פעיל</b><small>כיבוי משבית את כל החסימות בכל המכשירים</small></span></label>
@@ -2237,20 +2482,15 @@ async function renderPolicy(scopeParam) {
         ${appsPanel("אפליקציות חסומות נוספות")}
         <div class="panel"><div class="panel-head"><h2>אפליקציות חיוניות (תמיד מותרות)</h2></div><div class="panel-body"><div id="essBox"></div></div></div>
       </div>
-      <div id="secSites">${sitesPanel("אתרים חסומים", "כתובת אתר, למשל youtube.com. נחסמים גם כל תתי-האתרים שלו, בכל הדפדפנים והאפליקציות.")}</div>
-      <div class="panel"><div class="panel-head"><h2>סינון אינטרנט</h2></div><div class="panel-body stack" style="gap:10px">
-        <label class="check"><input type="checkbox" name="aiStrict" ${s.aiStrict ? "checked" : ""}><span><b>סינון חכם (AI) · קשוח ואיטי יותר</b><small>כל אתר חדש נבדק על ידי בינה מלאכותית במחשב של המוסד לפני שהוא נפתח, והתלמיד רואה בינתיים "בודק את האתר". דורש את שרת ה-AI במחשב (<a href="#/inst/${S.inst.id}/ai">התקנה ומצב</a>). כשהמחשב כבוי, הטלפונים חוזרים לסינון הרגיל.</small></span></label>
-        <label class="check"><input type="checkbox" name="adBlock" ${s.adBlock ? "checked" : ""}><span><b>חוסם פרסומות</b><small>חוסם פרסומות ואתרים לא ראויים בכל המכשירים. אפשר להפעיל או לכבות גם לכיתה או לתלמיד מסוים.</small></span></label>
-        <details class="faq" style="margin:0"><summary>שרת DNS מותאם (מתקדם)</summary>
-          <p>כתובת DNS-over-HTTPS שדרכה יעברו כל שאילתות הרשת במכשירים, במקום שרת הסינון המובנה. השאירו ריק לשימוש בברירת המחדל.</p>
-          <input class="input ltr" name="dnsServer" placeholder="https://dns.example.com/dns-query" value="${esc(s.dnsServer || "")}" style="margin-bottom:16px">
-        </details>
-      </div></div>
       <div class="panel" id="secStores"><div class="panel-head"><h2>חנויות אפליקציות</h2><a class="btn sm ghost" href="#/inst/${S.inst.id}/store">${ic("store")}ניהול החנות הכשרה</a></div><div class="panel-body grid-3" style="gap:10px">
         <label class="check"><input type="radio" name="playStore" value="open" ${s.playStore !== "blocked" ? "checked" : ""}><span><b>Google Play פתוחה</b><small>אפשר להתקין כל אפליקציה (אפליקציות חסומות עדיין ייחסמו)</small></span></label>
         <label class="check"><input type="radio" name="playStore" value="blocked" ${s.playStore === "blocked" ? "checked" : ""}><span><b>Google Play חסומה</b><small>מתקינים רק מהחנות הכשרה</small></span></label>
         <label class="check"><input type="checkbox" name="kosherStore" ${s.kosherStore !== false ? "checked" : ""}><span><b>החנות הכשרה פעילה</b><small>אייקון "החנות הכשרה" בטלפונים, עם האפליקציות שאישרתם</small></span></label>
         <label class="check"><input type="checkbox" name="blockApkInstall" ${s.blockApkInstall ? "checked" : ""}><span><b>חסימת התקנות מקובצי APK</b><small>כל התקנה מקובץ מתבטלת מיד. עדכוני מסנן כשר והחנות הכשרה ממשיכים לעבוד</small></span></label>
+      </div></div>
+      <div class="panel" id="secPerms"><div class="panel-head"><h2>הרשאות בטלפון</h2></div><div class="panel-body">
+        <p class="muted small" style="margin:0 0 12px">הורידו את הסימון מהרשאה שלא תרצו לדרוש. הטלפונים לא יבקשו אותה, לא יינעלו כשהיא כבויה ולא תגיע עליה התראה.</p>
+        <div class="grid-3" style="gap:8px">${PERMISSIONS.map(([id, name, lost]) => `<label class="check"><input type="checkbox" name="perm" value="${id}" ${(s.skipPermissions || []).includes(id) ? "" : "checked"}><span><b>${name}</b><small>${lost}</small></span></label>`).join("")}</div>
       </div></div>
       <div class="panel" id="secMore"><div class="panel-head"><h2>עדכוני אפליקציה</h2></div><div class="panel-body">
         <label class="check"><input type="checkbox" name="autoUpdate" ${s.autoUpdate ? "checked" : ""}><span><b>עדכון אוטומטי</b><small>כשיוצאת גרסה חדשה, כל הטלפונים מתבקשים מיד להתעדכן, בלי ללחוץ על "עדכון אפליקציה"</small></span></label>
@@ -2268,7 +2508,6 @@ async function renderPolicy(scopeParam) {
   f.addEventListener("change", syncCats); syncCats();
   const getApps = chipEditor($("appsBox"), "apps", s.customAppPackages || [], ro, changed);
   const getEssential = chipEditor($("essBox"), "apps", s.essentialAppPackages || [], ro, changed);
-  const getSites = chipEditor($("sitesBox"), "sites", s.blockedDomains || [], ro, changed);
   document.querySelector(".sec-nav").addEventListener("click", (e) => {
     const a = e.target.closest("[data-sec]");
     if (a) { e.preventDefault(); $(a.dataset.sec).scrollIntoView({ behavior: "smooth", block: "start" }); }
@@ -2278,8 +2517,6 @@ async function renderPolicy(scopeParam) {
   f.addEventListener("input", changed);
   f.addEventListener("change", changed);
   mark = saveBar(async () => {
-    const dns = f.dnsServer.value.trim();
-    if (dns && !/^https:\/\/[^\s/]+\.[^\s/]+\/\S*$/.test(dns)) { toast("כתובת שרת ה-DNS צריכה להתחיל ב-https:// ולכלול נתיב", true); return false; }
     const settings = {
       ...policy.settings,
       filteringEnabled: f.filteringEnabled.checked,
@@ -2287,15 +2524,12 @@ async function renderPolicy(scopeParam) {
       customCategoryIds: [...f.querySelectorAll('input[name="cat"]:checked')].map((x) => x.value),
       customAppPackages: getApps(),
       essentialAppPackages: getEssential(),
-      blockedDomains: getSites(),
-      adBlock: f.adBlock.checked,
-      aiStrict: f.aiStrict.checked,
-      dnsServer: dns,
       vpnEnabled: true,
       autoUpdate: f.autoUpdate.checked,
       playStore: f.playStore.value,
       kosherStore: f.kosherStore.checked,
       blockApkInstall: f.blockApkInstall.checked,
+      skipPermissions: [...f.querySelectorAll('input[name="perm"]:not(:checked)')].map((x) => x.value),
     };
     const telemetry = { reportDomains: f.reportDomains.checked, reportApps: f.reportApps.checked, intervalMinutes: parseInt(f.intervalMinutes.value, 10) };
     await setDoc(doc(db, "institutions", S.inst.id, "public", "policy"), {
@@ -2313,128 +2547,240 @@ function bindScopeBar(go2) {
   $("scDevice").onchange = (e) => { if (e.target.value) go2("device:" + e.target.value); };
 }
 
-// ----- Smart filtering (AI) -----------------------------------------------
-// The AI server is the Windows program (downloads/KosherGuard-AI-Setup.exe) running on a manager's
-// PC, signed in with that manager's account. It answers the phones' requests in
-// institutions/{i}/aiChecks/{site} and beats in institutions/{i}/ai/server. See firestore.rules.
-const AI_STATUS = { allow: ["green", "אושר"], block: ["red", "נחסם"], pending: ["blue", "ממתין"], checking: ["blue", "נבדק עכשיו"], error: ["warn", "לא נבדק"] };
+// ----- Website filtering ----------------------------------------------------
+// One choice for the whole institution: standard (AdGuard, plus a DNS server of its own if wanted)
+// or smart (the same, and an AI checks every new site through our gateway, folder gateway/).
+// Saved in public/policy (filterMode, dnsServer, aiBlocked, aiOffline, allowedDomains,
+// blockedDomains); the loading screen and the ad replacement in public/screens, drawn on the
+// phones by the same assets/kgscreens.js as the previews here.
+/** Kinds of sites smart filtering can block. Same ids as gateway/src/sites.js; the locked ones are always blocked (AiGate.kt). */
+const SITE_KINDS = [
+  ["adult", "תוכן לא צנוע", true], ["scam", "הונאות ותוכנות מזיקות", true], ["proxy", "עקיפת סינון", true],
+  ["dating", "היכרויות"], ["gambling", "הימורים"], ["violence", "אלימות"], ["drugs", "סמים ואלכוהול"],
+  ["social", "רשתות חברתיות"], ["video", "סרטונים וסדרות"], ["games", "משחקים"], ["music", "מוזיקה"],
+  ["entertainment", "בידור ורכילות"], ["news", "חדשות"], ["sports", "ספורט"], ["shopping", "קניות"],
+  ["forums", "פורומים וצ'אטים"], ["ai_chat", "צ'אט עם AI"], ["unknown", "אתרים שלא זוהו"],
+];
+const OTHER_KINDS = { education: "לימודים", religion: "יהדות ודת", reference: "מידע ועיון", business: "עסקים", government: "ממשל",
+  health: "בריאות", technology: "טכנולוגיה", finance: "כספים", travel: "נסיעות", other: "אחר" };
+const DEFAULT_AI_BLOCKED = ["dating", "gambling", "violence", "drugs", "social"]; // same as PolicyMerge.kt
 
-async function renderAi() {
-  const inst = S.inst;
-  const pol = await getDoc(doc(db, "institutions", inst.id, "public", "policy")).catch(() => null);
-  const settings = pol?.exists() ? (pol.data().settings || {}) : {};
-  const editable = can("editPolicy");
-  main(head("סינון חכם (AI)", `${esc(inst.name)} · בדיקת אתרים חדשים בבינה מלאכותית שרצה במחשב שלכם`) + `
-    <div class="grid-2" style="margin-bottom:22px;align-items:stretch">
-      <div class="panel"><div class="panel-head"><h2>שרתי ה-AI</h2><span id="aiSrvPill" class="pill">…</span></div>
-        <div class="rows" id="aiSrv">${loadingHtml}</div></div>
-      <div class="panel"><div class="panel-head"><h2>התקנה במחשב</h2></div><div class="panel-body stack" style="gap:12px">
-        <p class="muted" style="margin:0">מחשב Windows שנשאר דלוק משמש שרת בדיקה לכל המוסדות שאתם מנהלים. אפשר להתקין על כמה מחשבים: כל בקשה עוברת לשרת הפנוי והמהיר ביותר, ואם אחד נכבה האחרים ממשיכים. ההתקנה מורידה מודל AI (כ-5GB) ופועלת מעצמה בכל הפעלה של המחשב.</p>
-        <ol class="muted" style="margin:0;padding-inline-start:18px;line-height:1.9">
-          <li>מורידים ומריצים את תוכנת ההתקנה</li><li>מתחברים עם החשבון שלכם (${esc(S.email)})</li><li>זהו. המצב יופיע כאן תוך דקה</li></ol>
-        <a class="btn" href="../downloads/KosherGuard-AI-Setup.exe" download>${ic("download")}הורדת שרת ה-AI ל-Windows</a>
+/** A picture small enough to sit inside a settings document: shrunk until it fits [maxChars]. */
+async function pictureData(file, maxSide, maxChars) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    for (let side = maxSide; side >= 80; side = Math.round(side * 0.75)) {
+      const k = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      for (const q of [0.85, 0.65]) {
+        const data = c.toDataURL("image/webp", q); // a browser without WebP gives PNG, also fine
+        if (data.length <= maxChars) return data;
+      }
+    }
+  } finally { URL.revokeObjectURL(url); }
+  throw new Error("too big");
+}
+
+/**
+ * The visual editor of one screen ("loading" or "ad"): pick a template, type straight into the
+ * preview, change colours and picture. Returns a getter for what to save.
+ */
+function screenEditor(box, kind, saved, ro, onChange) {
+  const K = window.KGScreens, list = kind === "ad" ? K.ADS : K.LOADING;
+  const COLORS = [["bg1", "רקע"], ["bg2", "רקע שני"], ["accent", "צבע מוביל"], ["accent2", "צבע נוסף"], ["text", "טקסט"]];
+  const KEYS = ["template", "title", "subtitle", "image", "steps", ...COLORS.map((c) => c[0])];
+  let cfg = Object.fromEntries(KEYS.filter((k) => saved?.[k] != null).map((k) => [k, saved[k]]));
+  const host = kind === "ad" ? "" : "example.co.il";
+  box.innerHTML = `
+    <div class="scr-list">${list.map((t) => `<button type="button" class="scr-t" data-t="${t.id}" ${ro ? "disabled" : ""}><iframe tabindex="-1" sandbox="" title="${esc(t.name)}"></iframe><span>${esc(t.name)}</span></button>`).join("")}</div>
+    <div class="scr-edit ${kind}">
+      <iframe class="scr-view" sandbox="allow-same-origin" title="תצוגה מקדימה"></iframe>
+      <div class="stack" style="gap:12px">
+        <p class="muted small" data-tip style="margin:0"></p>
+        <div class="scr-colors">${COLORS.map(([k, l]) => `<label><input type="color" data-c="${k}" ${ro ? "disabled" : ""}><span>${l}</span></label>`).join("")}</div>
+        ${kind === "loading" ? `<label class="check"><input type="checkbox" data-steps ${ro ? "disabled" : ""}><span><b>פס התקדמות</b><small>מראה לתלמיד באיזה שלב הבדיקה</small></span></label>` : ""}
+        ${ro ? "" : `<div class="row-actions"><label class="btn sm ghost">${ic("plus")}<span data-pic></span><input type="file" accept="image/*" hidden></label>
+          <button type="button" class="btn sm ghost" data-nopic>${ic("trash")}הסרת התמונה</button>
+          <button type="button" class="btn sm ghost" data-reset>${ic("sync")}איפוס העיצוב</button></div>`}
+      </div>
+    </div>`;
+  const q = (s) => box.querySelector(s), view = q(".scr-view");
+  const thumbs = () => box.querySelectorAll(".scr-t").forEach((b) => {
+    b.classList.toggle("on", b.dataset.t === K.full(kind, cfg).template);
+    b.querySelector("iframe").srcdoc = K.doc(kind, { template: b.dataset.t, image: cfg.image, steps: false }, {});
+  });
+  const draw = () => {
+    const full = K.full(kind, cfg), pictureOnly = full.template === "image" && !!full.image;
+    view.srcdoc = K.doc(kind, cfg, { host, edit: !ro });
+    COLORS.forEach(([k]) => { q(`[data-c="${k}"]`).value = full[k]; });
+    q(".scr-colors").hidden = pictureOnly;
+    q("[data-tip]").textContent = ro ? "" : pictureOnly ? "התמונה ממלאת את מקום הפרסומת."
+      : full.template === "image" ? "העלו תמונה, והיא תוצג במקום הפרסומות." : "לוחצים על הטקסט בתצוגה וכותבים ישר עליו.";
+    if (q("[data-steps]")) q("[data-steps]").checked = full.steps;
+    if (!ro) { q("[data-pic]").textContent = full.image ? "החלפת תמונה" : kind === "ad" ? "העלאת תמונה" : "העלאת לוגו"; q("[data-nopic]").hidden = !full.image; }
+  };
+  // The preview runs no scripts of its own (sandbox); its text is read from here as it's typed.
+  view.onload = () => view.contentDocument?.querySelectorAll("[data-edit]").forEach((el) => {
+    el.oninput = () => { cfg[el.dataset.edit] = el.textContent.replace(/\s+/g, " ").trim().slice(0, el.dataset.edit === "title" ? 80 : 160); onChange(); };
+    el.onkeydown = (e) => { if (e.key === "Enter") e.preventDefault(); };
+  });
+  if (!ro) {
+    box.querySelectorAll(".scr-t").forEach((b) => (b.onclick = () => {
+      COLORS.forEach(([k]) => delete cfg[k]); // every template opens in its own colours
+      cfg.template = b.dataset.t; thumbs(); draw(); onChange();
+    }));
+    box.querySelectorAll("[data-c]").forEach((i) => (i.oninput = () => { cfg[i.dataset.c] = i.value; draw(); onChange(); }));
+    if (q("[data-steps]")) q("[data-steps]").onchange = (e) => { cfg.steps = e.target.checked; draw(); onChange(); };
+    q("input[type=file]").onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      try { cfg.image = await pictureData(file, kind === "ad" ? 900 : 360, kind === "ad" ? 110_000 : 40_000); }
+      catch { return toast("לא הצלחנו לקרוא את התמונה. נסו קובץ PNG או JPG", true); }
+      thumbs(); draw(); onChange();
+    };
+    q("[data-nopic]").onclick = () => { delete cfg.image; thumbs(); draw(); onChange(); };
+    q("[data-reset]").onclick = () => { cfg = { template: K.full(kind, cfg).template, ...(cfg.image ? { image: cfg.image } : {}) }; thumbs(); draw(); onChange(); };
+  }
+  thumbs(); draw();
+  return () => ({ ...cfg, template: K.full(kind, cfg).template });
+}
+
+async function renderWeb() {
+  main(loadingHtml);
+  const ref = (id) => doc(db, "institutions", S.inst.id, "public", id);
+  const [polSnap, scrSnap] = await Promise.all([getDoc(ref("policy")), getDoc(ref("screens"))]);
+  const raw = polSnap.exists() ? polSnap.data().settings || {} : {};
+  const s = { ...DEFAULT_SETTINGS, ...raw };
+  const mode = raw.filterMode || (raw.aiStrict ? "ai" : "standard");
+  const kinds = new Set(raw.aiBlocked || DEFAULT_AI_BLOCKED);
+  const screens = scrSnap.exists() ? scrSnap.data() : {};
+  const ro = !can("editPolicy"), dis = ro ? "disabled" : "";
+  const sites = (title, hint, id) => `<div class="panel"><div class="panel-head"><h2>${title}</h2></div><div class="panel-body"><p class="muted small" style="margin:0 0 10px">${hint}</p><div id="${id}"></div></div></div>`;
+
+  main(head("סינון אתרים", "בכל הטלפונים של מוסד הלימודים", ro ? '<span class="pill warn">צפייה בלבד</span>' : "") + `
+    <form id="web" class="stack">
+      ${s.filteringEnabled === false ? `<div class="callout">${ic("info")}<div>הסינון כולו כבוי כרגע. <a href="#/inst/${S.inst.id}/policy">להפעלה</a></div></div>` : ""}
+      <div class="grid-2 modes">
+        <label class="check mode"><input type="radio" name="mode" value="standard" ${mode === "ai" ? "" : "checked"} ${dis}><span>${ic("shield")}<b>סינון רגיל</b><small>חוסם פרסומות ואתרים לא צנועים. מהיר, בלי המתנה.</small></span></label>
+        <label class="check mode"><input type="radio" name="mode" value="ai" ${mode === "ai" ? "checked" : ""} ${dis}><span>${ic("spark")}<b>סינון חכם (AI)</b><small>כל מה שבסינון הרגיל, ובנוסף בינה מלאכותית בודקת כל אתר חדש, עם מסך טעינה בכניסה לאתר.</small></span></label>
+      </div>
+
+      <div class="panel" id="aiPanel"><div class="panel-head"><h2>מה הסינון החכם חוסם</h2></div><div class="panel-body stack" style="gap:16px">
+        <div class="kinds">${SITE_KINDS.map(([id, name, locked]) => `<label class="kind${locked ? " locked" : ""}" ${locked ? 'title="חסום תמיד"' : ""}><input type="checkbox" name="kind" value="${id}" ${locked || kinds.has(id) ? "checked" : ""} ${locked ? "disabled" : dis}><span>${locked ? ic("lock") : ""}${esc(name)}</span></label>`).join("")}</div>
+        <div class="field"><label>כשהבדיקה לא זמינה</label><select class="input" name="offline" ${dis}>
+          <option value="dns">אתר חדש נפתח עם הסינון הרגיל (מומלץ)</option>
+          <option value="block" ${s.aiOffline === "block" ? "selected" : ""}>אתר חדש מחכה עד שייבדק</option></select></div>
+        <div class="field"><label>בדיקת אתר</label><div style="display:flex;gap:8px"><input class="input ltr" id="tryHost" placeholder="example.com"><button type="button" class="btn sm ghost" id="tryBtn">בדיקה</button></div>
+          <div id="tryOut" class="small" style="margin-top:8px" aria-live="polite"></div></div>
       </div></div>
-    </div>
-    <div class="panel" style="margin-bottom:22px"><div class="panel-head"><h2>הגדרה</h2></div><div class="panel-body stack" style="gap:12px">
-      <label class="check"><input type="checkbox" id="aiStrict" ${settings.aiStrict ? "checked" : ""} ${editable ? "" : "disabled"}><span><b>סינון חכם פעיל בכל המוסד</b><small>כל אתר חדש נבדק לפני שהוא נפתח. אתר שנבדק נשמר ל-24 שעות לכל הטלפונים במוסד. אפשר להפעיל גם לכיתה או לתלמיד מ"מה חסום".</small></span></label>
-      <div class="field"><label>הנחיות נוספות ל-AI (לא חובה)</label>
-        <textarea class="input" id="aiPolicy" rows="2" placeholder="למשל: לחסום אתרי משחקים ורשתות חברתיות. לאשר אתרי לימוד." ${editable ? "" : "disabled"}>${esc(settings.aiPolicy || "")}</textarea></div>
-      <div class="field"><label>כשכל שרתי ה-AI כבויים</label><div class="grid-2" style="gap:10px">
-        <label class="check"><input type="radio" name="aiOffline" value="dns" ${settings.aiOffline !== "block" ? "checked" : ""} ${editable ? "" : "disabled"}><span><b>סינון רגיל</b><small>אתרים חדשים עוברים בסינון הרגיל עד שאחד השרתים חוזר</small></span></label>
-        <label class="check"><input type="radio" name="aiOffline" value="block" ${settings.aiOffline === "block" ? "checked" : ""} ${editable ? "" : "disabled"}><span><b>חסימת אתרים חדשים</b><small>אתר חדש מחכה עד ששרת יחזור ויבדוק אותו. אתרים שכבר נבדקו ממשיכים לעבוד</small></span></label>
+
+      <div class="grid-2">
+        ${sites("אתרים חסומים", "למשל youtube.com. נחסמים גם כל תתי-האתרים שלו. אפשר להוסיף חסימות לכיתה או לתלמיד ב\"מה חסום\".", "blockBox")}
+        ${sites("אתרים שתמיד פתוחים", "נפתחים תמיד, גם אם הסינון היה חוסם אותם.", "allowBox")}
+      </div>
+
+      <div class="panel"><div class="panel-head"><h2>שרת DNS</h2></div><div class="panel-body grid-2" style="gap:10px">
+        <label class="check"><input type="radio" name="dns" value="none" ${s.dnsServer ? "" : "checked"} ${dis}><span><b>ללא (מומלץ)</b><small>רק חוסם הפרסומות המובנה</small></span></label>
+        <label class="check"><input type="radio" name="dns" value="own" ${s.dnsServer ? "checked" : ""} ${dis}><span><b>שרת משלכם</b><small>נוסף על חוסם הפרסומות</small></span></label>
+        <div class="field" id="dnsField" style="grid-column:1/-1"><label>כתובת DNS-over-HTTPS</label><input class="input ltr" name="dnsServer" placeholder="https://dns.example.com/dns-query" value="${esc(s.dnsServer || "")}" ${dis}></div>
       </div></div>
-      ${editable ? `<div><button class="btn sm" id="aiSave">שמירה</button></div>` : ""}
-    </div></div>
-    <div class="panel"><div class="panel-head"><h2>אתרים שנבדקו</h2>
-        <div class="toolbar"><input class="input ltr" id="aiAddHost" placeholder="example.com" style="max-width:200px">
-          <button class="btn sm ghost" data-add="allow">אישור ידני</button><button class="btn sm ghost" data-add="block">חסימה ידנית</button></div></div>
-      <div class="rows" id="aiRows">${loadingHtml}</div></div>`);
 
-  // Every PC running the server reports in aiServers/{id} every 10s, and marks itself off
-  // (online: false) when it stops properly. Silent for 30s (switched off, no network) = off.
-  const SERVER_ALIVE_MS = 30 * 1000;
-  const isOn = (d) => d.online !== false && now() - ms(d.lastSeen) < SERVER_ALIVE_MS;
-  const seenAgo = (d) => {
-    const s = Math.max(0, Math.round((now() - ms(d.lastSeen)) / 1000));
-    return s < 60 ? `נראה לפני ${s} שנ׳` : ago(d.lastSeen);
-  };
-  const drawServers = (list) => {
-    const alive = list.filter(isOn);
-    $("aiSrvPill").className = "pill " + (alive.length ? "green" : list.length ? "red" : "warn");
-    $("aiSrvPill").textContent = alive.length ? `${alive.length} ${alive.length === 1 ? "פועל" : "פועלים"}` : list.length ? "כולם כבויים" : "לא הותקן";
-    $("aiSrv").innerHTML = !list.length ? emptyHtml("monitor", "עוד לא חובר מחשב", "התקינו את שרת ה-AI במחשב והתחברו עם החשבון שלכם")
-      : list.sort((a, b) => ms(b.lastSeen) - ms(a.lastSeen)).map((d) => {
-        const on = isOn(d);
-        return `<div class="row"><div class="dev-ic">${ic("monitor")}</div>
-          <div class="t"><b>${esc(d.host || "—")}</b><small><span class="ltr">${esc(d.model || "")}</span> · ${esc(d.account || "")}</small></div>
-          <div class="r">${on ? `<span class="muted">${d.busy ? `בודק ${d.busy}` : "פנוי"} · ~${Math.round(d.avgSeconds || 0)} שנ׳ לבדיקה · ${d.checksToday ?? 0} היום</span>`
-            : `<span class="muted">${d.online === false ? "כובה · " : ""}${seenAgo(d)}</span>`}
-            <span class="pill ${on ? "green" : "red"}">${on ? "פועל" : "כבוי"}</span>
-            ${on ? "" : `<button class="icon-btn" data-forget="${esc(d.id)}" title="הסרה מהרשימה">${ic("trash")}</button>`}</div></div>`;
-      }).join("");
-  };
-  let servers = [];
-  S.subs.push(onSnapshot(collection(db, "institutions", inst.id, "aiServers"),
-    (s) => { servers = s.docs.map((d) => ({ id: d.id, ...d.data() })); drawServers(servers); }, fail));
-  $("aiSrv").onclick = async (e) => {
-    const b = e.target.closest("[data-forget]");
-    if (!b || !confirm("להסיר את המחשב מהרשימה? אם הוא יופעל שוב, הוא יחזור אליה מעצמו.")) return;
-    try { await deleteDoc(doc(db, "institutions", inst.id, "aiServers", b.dataset.forget)); } catch (err) { fail(err); }
-  };
-  // Re-judged every 5s, so a server that goes quiet turns "off" here within seconds, not on the next change.
-  const tick = setInterval(() => drawServers(servers), 5000);
-  S.subs.push(() => clearInterval(tick));
+      <div class="panel"><div class="panel-head"><h2>מסך טעינה</h2><label class="check slim" id="loadSwitch"><input type="checkbox" name="loadingOn" ${screens.loading?.enabled ? "checked" : ""} ${dis}><span><b>להציג בכניסה לכל אתר</b></span></label></div>
+        <div class="panel-body" id="loadBody"></div></div>
+      <div class="panel"><div class="panel-head"><h2>במקום פרסומות</h2><label class="check slim"><input type="checkbox" name="adsOn" ${screens.ads?.enabled ? "checked" : ""} ${dis}><span><b>להציג תוכן במקום פרסומת שנחסמה</b></span></label></div>
+        <div class="panel-body" id="adBody"></div></div>
+      <p class="muted small" style="margin:0">מסך הטעינה והתוכן שבמקום פרסומות מוצגים בטלפונים שבהם הותקן אישור דף החסימה, בדפדפנים כמו Chrome. פרסומת שהאתר לא השאיר לה מקום בדף פשוט נעלמת.</p>
+    </form>`);
 
-  const col = collection(db, "institutions", inst.id, "aiChecks");
-  S.subs.push(onSnapshot(query(col, orderBy("requestedAt", "desc"), limit(150)), (snap) => {
-    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    $("aiRows").innerHTML = rows.length ? rows.map((r) => {
-      // Waiting for minutes: no server picked it up. Say so, rather than "pending" forever.
-      const stale = (r.status === "pending" || r.status === "checking") && now() - ms(r.requestedAt) > 3 * 60e3;
-      const [cls, label] = stale ? ["warn", "לא נבדק"] : (AI_STATUS[r.status] || ["", r.status]);
-      const why = stale ? "אף שרת AI לא היה זמין. ייבדק כשתלמיד ייכנס שוב ושרת יפעל"
-        : r.reason || (r.status === "pending" ? "ממתין לשרת" : "");
-      return `<div class="row"><div class="dev-ic">${ic(r.status === "block" ? "lock" : r.status === "allow" ? "shield" : "spark")}</div>
-        <div class="t"><b class="ltr">${esc(r.id)}</b><small>${esc(why)}${r.source === "manual" ? " · ידני" : ""}</small></div>
-        <div class="r">${r.category ? `<span class="pill">${esc(r.category)}</span>` : ""}${typeof r.risk === "number" && r.status !== "pending" ? `<span class="muted">סיכון ${r.risk}</span>` : ""}
-          <span class="pill ${cls}">${label}</span><span class="muted">${ago(r.checkedAt || r.requestedAt)}</span>
-          <button class="icon-btn" data-ai="allow" data-d="${esc(r.id)}" title="אישור">${ic("unlock")}</button>
-          <button class="icon-btn" data-ai="block" data-d="${esc(r.id)}" title="חסימה">${ic("lock")}</button>
-          <button class="icon-btn" data-ai="recheck" data-d="${esc(r.id)}" title="בדיקה מחדש">${ic("sync")}</button></div></div>`;
-    }).join("") : emptyHtml("spark", "עוד לא נבדקו אתרים", "כשהסינון החכם פעיל, כל אתר חדש שתלמיד פותח יופיע כאן");
-  }, fail));
-
-  const setManual = async (site, status) => {
-    site = String(site || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^www\./, "");
-    if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(site)) return toast("כתובת אתר לא תקינה", true);
-    await setDoc(doc(col, site), {
-      domain: site, status, source: "manual", category: "ידני", risk: status === "block" ? 100 : 0,
-      reason: status === "block" ? "נחסם ידנית על ידי המוסד" : "אושר ידנית על ידי המוסד",
-      requestedAt: serverTimestamp(), checkedAt: serverTimestamp(), checkedBy: S.email,
-    });
-    toast(status === "block" ? "נחסם" : "אושר");
+  const f = $("web");
+  let mark = () => {};
+  const changed = () => mark();
+  const getBlocked = chipEditor($("blockBox"), "sites", s.blockedDomains || [], ro, changed);
+  const getAllowed = chipEditor($("allowBox"), "sites", s.allowedDomains || [], ro, changed);
+  const getLoading = screenEditor($("loadBody"), "loading", screens.loading, ro, changed);
+  const getAd = screenEditor($("adBody"), "ad", screens.ads, ro, changed);
+  const sync = () => {
+    const ai = f.mode.value === "ai";
+    $("aiPanel").hidden = !ai;
+    $("dnsField").hidden = f.dns.value !== "own";
+    $("loadSwitch").hidden = ai; // smart filtering always has a loading screen
+    $("loadBody").hidden = !ai && !f.loadingOn.checked;
+    $("adBody").hidden = !f.adsOn.checked;
   };
-  $("aiRows").closest(".panel").onclick = async (e) => {
-    const b = e.target.closest("[data-ai],[data-add]");
-    if (!b) return;
+  f.addEventListener("change", sync);
+  f.onsubmit = (e) => e.preventDefault();
+  sync();
+
+  const tryIt = async () => {
+    const { good } = normalizeDomains($("tryHost").value);
+    if (!good.length) return toast("כתבו כתובת אתר, למשל example.com", true);
+    const out = $("tryOut"), btn = $("tryBtn");
+    btn.disabled = true;
+    out.textContent = "בודק את " + good[0] + "…";
     try {
-      if (b.dataset.add) { await setManual($("aiAddHost").value, b.dataset.add); $("aiAddHost").value = ""; return; }
-      if (b.dataset.ai === "recheck") { await deleteDoc(doc(col, b.dataset.d)); toast("ייבדק שוב בפעם הבאה שייפתח"); return; }
-      await setManual(b.dataset.d, b.dataset.ai);
-    } catch (err) { fail(err); }
+      const token = await auth.currentUser.getIdToken();
+      let res;
+      for (let i = 0; i < 15; i++) {
+        res = await fetch(GATEWAY_URL + "/check", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ host: good[0] }) });
+        if (res.status !== 202) break;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      if (res.status === 429) out.textContent = "מכסת הבדיקות של היום נוצלה. הבדיקות יתחדשו מחר.";
+      else if (res.status !== 200) throw new Error("gateway " + res.status);
+      else {
+        const r = await res.json();
+        const kind = SITE_KINDS.find((k) => k[0] === r.category);
+        const blocked = !!kind && f.querySelector(`input[name="kind"][value="${r.category}"]`).checked;
+        out.innerHTML = `<span class="pill ${blocked ? "warn" : "green"}">${blocked ? "ייחסם" : "ייפתח"}</span> <b>${esc(kind?.[1] || OTHER_KINDS[r.category] || "אחר")}</b> · ${esc(r.reason)}`;
+      }
+    } catch { out.textContent = "שירות הבדיקה לא זמין כרגע. נסו שוב בעוד כמה דקות."; }
+    btn.disabled = false;
   };
-  if ($("aiSave")) $("aiSave").onclick = async () => {
-    try {
-      const fresh = await getDoc(doc(db, "institutions", inst.id, "public", "policy"));
-      const data = fresh.exists() ? fresh.data() : { settings: DEFAULT_SETTINGS, telemetry: DEFAULT_TELEMETRY, version: 0 };
-      const next = { ...(data.settings || {}), aiStrict: $("aiStrict").checked, aiPolicy: $("aiPolicy").value.trim(),
-        aiOffline: document.querySelector('input[name="aiOffline"]:checked')?.value === "block" ? "block" : "dns" };
-      await setDoc(doc(db, "institutions", inst.id, "public", "policy"), {
-        settings: next, version: (data.version || 0) + 1, updatedAt: serverTimestamp(), updatedBy: S.email,
-      }, { mergeFields: ["settings", "version", "updatedAt", "updatedBy"] });
-      toast("נשמר. הטלפונים יתעדכנו תוך שניות");
-    } catch (err) { fail(err); }
-  };
+  $("tryBtn").onclick = tryIt;
+  $("tryHost").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); tryIt(); } };
+  if (ro) return;
+
+  const save = saveBar(async () => {
+    const own = f.dns.value === "own" ? f.dnsServer.value.trim() : "";
+    if (f.dns.value === "own" && !/^https:\/\/[^\s/]+\.[^\s/]+\/\S*$/.test(own)) { toast("כתובת שרת ה-DNS צריכה להתחיל ב-https:// ולכלול נתיב", true); return false; }
+    // Read again: the rest of the policy is edited in "מה חסום" and "זמני מסך".
+    const fresh = await getDoc(ref("policy"));
+    const data = fresh.exists() ? fresh.data() : { settings: DEFAULT_SETTINGS, telemetry: DEFAULT_TELEMETRY, version: 0 };
+    const { aiPolicy, ...rest } = data.settings || {};
+    const settings = {
+      ...rest,
+      filterMode: f.mode.value,
+      dnsServer: own,
+      aiBlocked: [...f.querySelectorAll('input[name="kind"]:checked:not(:disabled)')].map((x) => x.value),
+      aiOffline: f.offline.value,
+      blockedDomains: getBlocked(),
+      allowedDomains: getAllowed(),
+      vpnEnabled: true,
+      // For phones still on a version before 4.1: the same ad blocker, without the old AI.
+      adBlock: true, aiStrict: false,
+    };
+    const stamp = { updatedAt: serverTimestamp(), updatedBy: S.email };
+    const b = writeBatch(db);
+    b.set(ref("policy"), { settings, telemetry: data.telemetry || DEFAULT_TELEMETRY, version: (data.version || 0) + 1, ...stamp },
+      { mergeFields: ["settings", "telemetry", "version", "updatedAt", "updatedBy"] }); // keeps a pending "update" request
+    b.set(ref("screens"), { loading: { ...getLoading(), enabled: f.loadingOn.checked }, ads: { ...getAd(), enabled: f.adsOn.checked }, ...stamp });
+    await b.commit();
+    toast("נשמר. מכשירים מחוברים יתעדכנו תוך שניות");
+    S.dirty = false;
+    renderWeb();
+  });
+  mark = save;
+  // The site-check box isn't a setting.
+  const touched = (e) => { if (e.target.id !== "tryHost") mark(); };
+  f.addEventListener("input", touched);
+  f.addEventListener("change", touched);
 }
 
 // ----- Kosher store ---------------------------------------------------------

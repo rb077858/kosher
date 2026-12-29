@@ -13,3 +13,6 @@ export const SUPER_ADMINS = ["rb077858@gmail.com", "ybirenbaum@gmail.com"];
 
 // A device counts as online if it reported within this window (report interval is 5 min).
 export const ONLINE_WINDOW_MS = 11 * 60 * 1000;
+
+// The AI gateway (folder gateway/). Also GATEWAY_URL in app/build.gradle.kts.
+export const GATEWAY_URL = "https://kosher-ai.reembir.com";

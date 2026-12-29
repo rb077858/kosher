@@ -11,6 +11,7 @@
 <link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
 <script src="../vendor/qrcode.js"></script>
 <script src="../shared.js"></script>
+<script src="../assets/kgscreens.js?v=1"></script>
 <style>
   body { min-height: 100vh; }
   .topbar .who { margin-inline-start: auto; display: flex; align-items: center; gap: 10px; color: #c7d2e8; font-size: 14px; }
@@ -272,6 +273,53 @@
   .loading { display: grid; place-items: center; min-height: 60vh; color: var(--muted); }
   .spinner { width: 36px; height: 36px; border-radius: 50%; border: 3px solid var(--border); border-top-color: var(--brand); animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  /* Preparing a kosher phone */
+  .seg { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: 13px; background: var(--surface); justify-self: start; align-self: flex-start; }
+  .seg button { display: inline-flex; align-items: center; gap: 8px; padding: 9px 20px; border: 0; border-radius: 10px; background: none; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer; }
+  .seg button.on { background: var(--brand-soft); color: var(--brand); }
+  .seg svg { width: 18px; height: 18px; }
+  .usb-state { display: grid; gap: 4px; padding: 16px; border: 1px solid var(--border); border-radius: 14px; }
+  .usb-state span { color: var(--muted); font-size: 14px; }
+  .usb-state.ok { border-color: var(--accent); background: var(--accent-soft); }
+  .usb-state.bad { border-color: var(--warn); background: var(--warn-soft); }
+  .usb-steps { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; color: var(--muted); }
+  .usb-steps[hidden], #wayQr[hidden], #wayUsb[hidden], #usbGo[hidden], #kpFrpSave[hidden] { display: none; }
+  .usb-steps li::before { content: "○"; display: inline-block; width: 24px; }
+  .usb-steps .now { color: var(--text); font-weight: 700; } .usb-steps .now::before { content: "●"; color: var(--brand); }
+  .usb-steps .done { color: var(--text); } .usb-steps .done::before { content: "✓"; color: var(--accent); }
+  .usb-steps .bad { color: var(--text); } .usb-steps .bad::before { content: "✕"; color: var(--warn); }
+  /* Website filtering */
+  #web [hidden] { display: none; }
+  #web, #web > *, #web .panel, #web .panel-body > * { min-width: 0; }
+  .check.mode { padding: 18px; }
+  .check.mode svg { width: 24px; height: 24px; color: var(--brand); display: block; margin-bottom: 8px; }
+  .check.mode b { font-size: 18px; margin-bottom: 4px; }
+  .check.slim { padding: 6px 12px; }
+  .check.slim b { font-size: 14px; }
+  .check.slim input { margin-top: 2px; }
+  .kinds { display: flex; flex-wrap: wrap; gap: 8px; }
+  .kind input { position: absolute; opacity: 0; pointer-events: none; }
+  .kind { position: relative; cursor: pointer; }
+  .kind span { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border: 1px solid var(--border); border-radius: 999px; font-size: 14px; }
+  .kind svg { width: 14px; height: 14px; }
+  .kind:has(input:checked) span { border-color: var(--brand); background: var(--brand-soft); font-weight: 600; }
+  .kind:has(input:focus-visible) span { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .kind.locked { cursor: default; opacity: .75; }
+  .scr-list { display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 14px; }
+  .scr-t { flex: 0 0 auto; width: 116px; padding: 0; border: 2px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--surface); color: inherit; font: inherit; font-size: 13px; cursor: pointer; }
+  .scr-t.on { border-color: var(--brand); font-weight: 700; }
+  .scr-t span { display: block; padding: 7px 4px; }
+  .scr-t iframe { display: block; border: 0; pointer-events: none; width: 336px; height: 400px; transform: scale(.3334); transform-origin: top right; margin: 0 0 -266px -224px; }
+  #adBody .scr-t { width: 160px; }
+  #adBody .scr-t iframe { width: 312px; height: 160px; transform: scale(.5); margin: 0 0 -80px -156px; }
+  .scr-edit { display: grid; grid-template-columns: 290px 1fr; gap: 22px; align-items: start; }
+  .scr-edit.ad { grid-template-columns: minmax(0, 1fr); }
+  .scr-view { width: 100%; height: 500px; border: 1px solid var(--border); border-radius: 22px; background: #fff; }
+  .scr-edit.ad .scr-view { max-width: 480px; height: 150px; border-radius: 12px; }
+  .scr-colors { display: flex; flex-wrap: wrap; gap: 12px; }
+  .scr-colors label { display: grid; justify-items: center; gap: 4px; font-size: 12.5px; cursor: pointer; }
+  .scr-colors input { width: 46px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); cursor: pointer; }
+  @media (max-width: 760px) { .scr-edit { grid-template-columns: minmax(0, 1fr); } }
 </style>
 </head>
 <body>

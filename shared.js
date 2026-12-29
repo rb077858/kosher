@@ -189,6 +189,7 @@ const DEFAULT_CATALOG = {
     "com.android.deskclock",
     "com.android.settings",
     "com.kosherguard.filter",
+    "com.rb077858.kosherguard",
     "com.google.android.inputmethod.latin"
   ]
 };
