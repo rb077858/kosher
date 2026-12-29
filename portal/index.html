@@ -9,9 +9,6 @@
 <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 <link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
-<script src="../vendor/qrcode.js"></script>
-<script src="../shared.js"></script>
-<script src="../assets/kgscreens.js?v=1"></script>
 <style>
   body { min-height: 100vh; }
   .topbar .who { margin-inline-start: auto; display: flex; align-items: center; gap: 10px; color: #c7d2e8; font-size: 14px; }
@@ -399,12 +396,47 @@
 <dialog class="palette" id="palette"></dialog>
 <div class="toast" id="toast"></div>
 
+<script>
+  // No loading circle stays forever: one that is still turning after 20 seconds, anywhere in the portal,
+  // becomes a message with a retry button. If the data arrives later it replaces the message.
+  window.loadFailed = (el, error) => {
+    el.hidden = false;
+    el.innerHTML = '<div class="card" style="padding:24px;max-width:420px;text-align:center;display:grid;gap:10px;justify-items:center">' +
+      '<b>הטעינה לא הצליחה</b><span class="small muted">בדקו את החיבור לאינטרנט ונסו שוב. חוסם פרסומות או סינון ברשת עלולים לחסום את הפורטל.</span>' +
+      '<button class="btn sm" type="button">ניסיון נוסף</button><small class="muted ltr"></small></div>';
+    el.querySelector("button").onclick = () => location.reload();
+    el.querySelector("small").textContent = error ? String(error.code || error.message || error).slice(0, 200) : "";
+  };
+  (() => {
+    const since = new WeakMap();
+    setInterval(() => {
+      for (const spinner of document.querySelectorAll(".loading > .spinner")) {
+        if (!spinner.getClientRects().length) { since.delete(spinner); continue; }
+        if (!since.has(spinner)) since.set(spinner, Date.now());
+        else if (Date.now() - since.get(spinner) > 20000) window.loadFailed(spinner.parentElement);
+      }
+    }, 1000);
+  })();
+</script>
 <script type="module">
   // The site lets browsers keep files for 4 hours, so a new portal.js could stay hidden that long.
   // build.json is always fetched fresh and names the current build, which loads a fresh portal.js.
-  let v = "";
-  try { v = (await (await fetch("build.json?t=" + Date.now(), { cache: "no-store" })).json()).v; } catch {}
-  await import("./portal.js?v=" + encodeURIComponent(v || Date.now()));
+  // Every other file gets the same ?v=, so a page never mixes files of two versions.
+  const loading = document.getElementById("viewLoading");
+  try {
+    let v = "";
+    try { v = (await (await fetch("build.json?t=" + Date.now(), { cache: "no-store", signal: AbortSignal.timeout(8000) })).json()).v; } catch {}
+    const q = "?v=" + encodeURIComponent(v || Date.now());
+    await Promise.all(["../vendor/qrcode.js", "../shared.js", "../assets/kgscreens.js"].map((src) => new Promise((ok, no) => {
+      const s = document.createElement("script");
+      s.src = src + q; s.onload = ok; s.onerror = () => no(new Error("לא נטען: " + src.split("/").pop()));
+      document.head.append(s);
+    })));
+    await import("./portal.js" + q);
+  } catch (e) {
+    console.error(e);
+    window.loadFailed(loading, e);
+  }
 </script>
 </body>
 </html>

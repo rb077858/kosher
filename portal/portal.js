@@ -11,8 +11,11 @@ import {
   getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, addDoc, collection, query, where,
   orderBy, limit, onSnapshot, writeBatch, serverTimestamp, Timestamp, getCountFromServer, connectFirestoreEmulator,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
-import { FIREBASE_CONFIG, GATEWAY_URL, SUPER_ADMINS, ONLINE_WINDOW_MS } from "../assets/config.js";
-import { newMasterSecret, randomToken, computeUnlockCode, makeSlotKey } from "../assets/kgcrypto.js";
+// Loaded with this file's own ?v=, so they always match it. A plain import could get a copy the browser
+// kept from an older version; one missing name there stops the whole portal from starting.
+const BUILD = new URL(import.meta.url).search;
+const [{ FIREBASE_CONFIG, GATEWAY_URL, SUPER_ADMINS, ONLINE_WINDOW_MS }, { newMasterSecret, randomToken, computeUnlockCode, makeSlotKey }] =
+  await Promise.all([import("../assets/config.js" + BUILD), import("../assets/kgcrypto.js" + BUILD)]);
 
 const app = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(app);
@@ -378,7 +381,8 @@ async function boot(user) {
       S.manager = { id: m.id, ...m.data() };
       const i = await getDoc(doc(db, "institutions", S.manager.instId));
       if (!i.exists()) throw new Error("no institution");
-    } catch {
+    } catch (e) {
+      if (e.code && e.code !== "permission-denied") return window.loadFailed($("viewLoading"), e); // no connection isn't "no access"
       $("noAccessEmail").textContent = user.email;
       return show("viewNoAccess");
     }
@@ -880,7 +884,7 @@ async function renderProvision(instId) {
   };
   const findPhone = async () => {
     try {
-      adb ||= await import("../vendor/adb.js?v=1");
+      adb ||= await import("../vendor/adb.js" + BUILD);
       const [first] = await adb.connected();
       if (first) await connectTo(first);
       else if (!phone && !busy) usbSay("<b>אין טלפון מחובר</b><span>מחברים בכבל ולוחצים \"חיבור טלפון\".</span>");
