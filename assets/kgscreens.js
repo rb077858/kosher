@@ -161,7 +161,7 @@
     function open(state) {
       show(state === "allow" ? "done" : "queued");
       var wait = state === "allow" ? Math.max(350, o.minMs - (Date.now() - since)) : 150;
-      setTimeout(function () { location.replace(location.href); }, wait);
+      setTimeout(function () { location.reload(); }, wait);
     }
     function poll() {
       fetch(o.statusPath + "?n=" + Date.now(), { cache: "no-store" }).then(function (r) {
